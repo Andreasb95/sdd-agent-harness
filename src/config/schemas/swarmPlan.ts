@@ -11,8 +11,11 @@ export interface WorkPackage {
   dependsOn: string[];
 }
 
+export type ComplexityLevel = 'low' | 'medium' | 'high';
+
 export interface SwarmPlan {
   architectureSummary: string;
+  complexity?: ComplexityLevel;
   packages: WorkPackage[];
 }
 
@@ -52,6 +55,7 @@ export function createSwarmPlanSchema(
   return z
     .object({
       architectureSummary: z.string(),
+      complexity: z.enum(['low', 'medium', 'high']).default('medium'),
       packages: z.array(workPackageSchema).min(1).max(config.maxPackages),
     })
     .superRefine((plan, ctx) => {

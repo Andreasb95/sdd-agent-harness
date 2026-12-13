@@ -41,6 +41,7 @@ export const SddConfigSchema = z.object({
   specialties: z.array(z.string().min(1)).min(1),
   maxPackages: z.number().int().min(1).max(20).default(6),
   maxConcurrency: z.number().int().min(1).max(10).default(3),
+  maxJsonAttempts: z.number().int().min(1).max(10).default(3),
   maxRepairAttempts: z.number().int().min(0).max(5).default(3),
   rolesDir: z.string().min(1).default('.agent/roles'),
   skillsDir: z.string().min(1).default('.agent/skills'),

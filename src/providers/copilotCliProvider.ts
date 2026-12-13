@@ -3,7 +3,10 @@ import { ChatMessage, ToolDefinition } from '../core/hostAdapter';
 import { PRESETS } from '../config/presets';
 import type { ModelConfig } from '../config/sddConfig';
 
-export function createCopilotCliProvider(models: ModelConfig = PRESETS['typescript-node'].models) {
+export function createCopilotCliProvider(
+  models: ModelConfig = PRESETS['typescript-node'].models,
+  options?: { modelOverride?: string }
+) {
   const client = new CopilotClient();
 
   return async function generateCompletion(
@@ -17,8 +20,14 @@ export function createCopilotCliProvider(models: ModelConfig = PRESETS['typescri
       reasoning: models.reasoning,
     };
 
+    const perTierEnv = process.env[`SDD_MODEL_${tier.toUpperCase()}`];
+    const override =
+      perTierEnv?.trim() ||
+      (tier !== 'fast' ? options?.modelOverride || process.env.SDD_MODEL || process.env.COPILOT_MODEL : undefined);
+    const chosenModel = override?.trim() || modelMap[tier];
+
     const session = await client.createSession({
-      model: modelMap[tier],
+      model: chosenModel,
       onPermissionRequest: approveAll,
       tools: tools.map((t) => ({
         name: t.name,
