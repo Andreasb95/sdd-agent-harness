@@ -1,0 +1,50 @@
+{
+  "name": "sdd-agent-harness",
+  "displayName": "SDD Agent Harness",
+  "description": "Deterministic TypeScript Spec-Driven Development Swarm Orchestrator",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.98.0",
+    "node": ">=20.0.0"
+  },
+  "categories": [
+    "AI",
+    "Other"
+  ],
+  "main": "./dist/extension.js",
+  "bin": {
+    "sdd": "./dist/cli.js"
+  },
+  "activationEvents": [
+    "onChatParticipant:sdd"
+  ],
+  "contributes": {
+    "chatParticipants": [
+      {
+        "id": "sdd-agent-harness.sdd",
+        "name": "sdd",
+        "fullName": "SDD Swarm Orchestrator",
+        "description": "Spec-Driven Development Multi-Agent Swarm Orchestrator",
+        "isSticky": true
+      }
+    ]
+  },
+  "scripts": {
+    "build": "node esbuild.config.mjs",
+    "build:prod": "node esbuild.config.mjs --production",
+    "watch": "node esbuild.config.mjs --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "node esbuild.config.mjs --tests && node --test dist/tests/harness.test.cjs",
+    "sdd": "node dist/cli.js"
+  },
+  "dependencies": {
+    "@github/copilot-sdk": "^0.1.0",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.98.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.8.0"
+  }
+}

@@ -1,0 +1,17 @@
+{
+  "preset": "typescript-node",
+  "projectName": "sdd-agent-harness",
+  "allowedPathPrefixes": ["src/", "tests/"],
+  "specialties": ["backend", "frontend", "core", "tests"],
+  "maxPackages": 6,
+  "maxConcurrency": 3,
+  "maxRepairAttempts": 3,
+  "rolesDir": ".agent/roles",
+  "skillsDir": ".agent/skills",
+  "verificationGate": {
+    "type": "typescript",
+    "tsconfigPath": "tsconfig.json",
+    "testCommand": "node --test dist/tests/*.test.cjs",
+    "timeoutMs": 120000
+  }
+}

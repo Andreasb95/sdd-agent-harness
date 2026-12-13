@@ -1,0 +1,117 @@
+# SDD Agent Harness Template
+
+A config-driven **Spec-Driven Development (SDD)** multi-agent swarm orchestrator built with TypeScript, Zod, and GitHub Copilot SDK / VS Code Language Model APIs.
+
+Use this repository as a reusable template for new software projects. Each project is configured declaratively via `sdd.config.json`, role prompts in `.agent/roles/`, and domain skills in `.agent/skills/`.
+
+## Architecture
+
+1. **Architect Phase**: Reads `.agent/roles/architect.md` and available skills, then generates a validated `SwarmPlan` (dependency DAG of conflict-free `WorkPackage`s).
+2. **Human-in-the-Loop (HITL) Approval**: Displays the plan and requests confirmation before modifying project files.
+3. **Parallel Swarm Execution**: Runs independent `WorkPackage`s concurrently up to `maxConcurrency`, enforcing scoped file access (`allowedFiles`) and workspace path safety.
+4. **Verification Gate & Auto-Repair Loop**: Runs the configured `verificationGate` (TypeScript + tests, custom shell command, or none). If failures map to specific package files, affected packages and their downstream dependents are automatically re-run with error diagnostics.
+5. **Code Review Phase**: Runs `.agent/roles/reviewer.md` against all modified files.
+
+## Quick Start
+
+```bash
+npm install
+npm run build
+npm test
+```
+
+Run via CLI:
+
+```bash
+node dist/cli.js "Add a rate limiter utility with unit tests" --yes
+# or with a custom config file:
+node dist/cli.js "Implement user service" --config ./sdd.config.json
+```
+
+## Configuration (`sdd.config.json`)
+
+The harness reads `sdd.config.json` from the workspace root (falling back to the `typescript-node` preset if missing).
+
+```json
+{
+  "preset": "typescript-node",
+  "projectName": "my-service",
+  "allowedPathPrefixes": ["src/", "tests/"],
+  "specialties": ["backend", "frontend", "core", "tests"],
+  "maxPackages": 6,
+  "maxConcurrency": 3,
+  "maxRepairAttempts": 3,
+  "rolesDir": ".agent/roles",
+  "skillsDir": ".agent/skills",
+  "verificationGate": {
+    "type": "typescript",
+    "tsconfigPath": "tsconfig.json",
+    "testCommand": "node --test dist/tests/*.test.cjs",
+    "timeoutMs": 120000
+  }
+}
+```
+
+### Presets
+
+- **`typescript-node`** (default): Configures `src/` & `tests/`, TypeScript + Node skills, and the `typescript` verification gate (`tsc --noEmit` + optional `testCommand`).
+- **`custom`**: Minimal generic baseline (`src/`, `core` & `tests` specialties, `none` gate by default) ready to customize for any stack.
+
+### Custom Verification Gate Examples
+
+**Python (`pytest`)**:
+
+```json
+{
+  "preset": "custom",
+  "projectName": "my-python-app",
+  "allowedPathPrefixes": ["app/", "tests/"],
+  "specialties": ["api", "core", "tests"],
+  "verificationGate": {
+    "type": "command",
+    "command": "pytest",
+    "args": ["-q"],
+    "timeoutMs": 120000
+  }
+}
+```
+
+**Go (`go test`)**:
+
+```json
+{
+  "preset": "custom",
+  "projectName": "my-go-service",
+  "allowedPathPrefixes": ["cmd/", "internal/", "pkg/"],
+  "specialties": ["api", "core", "tests"],
+  "verificationGate": {
+    "type": "command",
+    "command": "go",
+    "args": ["test", "./..."],
+    "timeoutMs": 120000
+  }
+}
+```
+
+**Salesforce (`sf project deploy validate`)**:
+
+```json
+{
+  "preset": "custom",
+  "projectName": "my-sf-project",
+  "allowedPathPrefixes": ["force-app/"],
+  "specialties": ["apex-backend", "lwc-frontend", "metadata", "apex-test"],
+  "verificationGate": {
+    "type": "command",
+    "command": "sf",
+    "args": ["project", "deploy", "validate", "--source-dir", "force-app", "--target-org", "dev-scratch", "--json"],
+    "timeoutMs": 180000
+  }
+}
+```
+
+## Customizing Roles & Skills
+
+- **Roles** (`.agent/roles/`): Edit `architect.md`, `developer.md`, and `reviewer.md` to match your project's architecture and conventions.
+- **Skills** (`.agent/skills/<skill-name>/SKILL.md`): Add domain-specific coding standards and reference them in `sdd.config.json` under `rolePolicies`.
+- **MCP Servers**: Add project-specific MCP servers in `.mcp.json` or `.vscode/mcp.json` as needed.
