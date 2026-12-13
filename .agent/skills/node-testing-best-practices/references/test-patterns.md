@@ -1,5 +1,10 @@
 # Node.js Test Patterns (`node:test`)
 
+## Table of Contents
+- [Isolated Filesystem Fixture](#isolated-filesystem-fixture)
+- [Async Rejection Assertions](#async-rejection-assertions)
+- [Schema Validation Assertions](#schema-validation-assertions)
+
 ## Isolated Filesystem Fixture
 ```ts
 const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sdd-test-'));

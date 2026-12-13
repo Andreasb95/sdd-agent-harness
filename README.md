@@ -117,7 +117,7 @@ The harness reads `sdd.config.json` from the workspace root (falling back to the
   ```text
   .agent/skills/<skill-name>/
   ├── SKILL.md       # Required: YAML frontmatter (name, description, optional license/compatibility/metadata/allowed-tools) + instructions
-  ├── references/    # Optional: Detailed docs loaded on demand via load_skill(skillName, resourcePath)
+  ├── references/    # Optional: Detailed docs (start each file with a `## Table of Contents`) loaded on demand via load_skill(skillName, resourcePath)
   ├── scripts/       # Optional: Executable helper scripts
   └── assets/        # Optional: Templates or static assets
   ```

@@ -1,5 +1,10 @@
 # TypeScript & Node.js Clean Code Checklist
 
+## Table of Contents
+- [Type Safety](#type-safety)
+- [Module Boundaries & Error Handling](#module-boundaries--error-handling)
+- [Cross-Platform Path Handling (Windows & POSIX)](#cross-platform-path-handling-windows--posix)
+
 ## Type Safety
 - Avoid `any` in public interfaces; use `unknown` for untrusted JSON and narrow via Zod or type guards.
 - Use `import type` for type-only imports to prevent circular runtime dependencies.
