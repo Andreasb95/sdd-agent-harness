@@ -28,6 +28,14 @@ node dist/cli.js "Add a rate limiter utility with unit tests" --yes
 node dist/cli.js "Implement user service" --config ./sdd.config.json
 ```
 
+### VS Code Copilot Chat & Command Palette
+
+The VS Code extension uses the modern **Language Model Tool** (`vscode.lm.registerTool`) and **Custom Agent** APIs (avoiding deprecated Chat Participants):
+
+- **Copilot Chat Custom Agent**: Select **SDD Swarm** from the Copilot Chat Agent Picker (defined in [.github/agents/sdd.agent.md](.github/agents/sdd.agent.md)).
+- **Copilot Chat Tool Reference**: In Agent Mode, reference `#sddPipeline` directly in your prompt.
+- **Command Palette**: Run `SDD: Run Swarm Pipeline` (`Ctrl+Shift+P` / `Cmd+Shift+P`) to execute the pipeline with live output in the `SDD Agent Harness` Output Channel.
+
 ## Configuration (`sdd.config.json`)
 
 The harness reads `sdd.config.json` from the workspace root (falling back to the `typescript-node` preset if missing).

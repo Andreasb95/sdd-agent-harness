@@ -308,3 +308,25 @@ describe('Agent Skills Open Standard (skillLoader)', () => {
     );
   });
 });
+
+describe('VS Code extension manifest', () => {
+  it('uses modern Language Model Tool and Custom Agent instead of deprecated Chat Participants', async () => {
+    const pkgRaw = await fs.readFile(path.join(process.cwd(), 'package.json'), 'utf-8');
+    const pkg = JSON.parse(pkgRaw) as {
+      activationEvents?: string[];
+      contributes?: {
+        chatParticipants?: unknown;
+        commands?: Array<{ command: string }>;
+        languageModelTools?: Array<{ name: string; toolReferenceName?: string }>;
+      };
+    };
+
+    assert.equal(pkg.contributes?.chatParticipants, undefined);
+    assert.ok(pkg.contributes?.languageModelTools?.some((t) => t.name === 'sdd-agent-harness_runPipeline'));
+    assert.ok(pkg.contributes?.commands?.some((c) => c.command === 'sdd-agent-harness.runPipeline'));
+    assert.ok(!pkg.activationEvents?.some((e) => e.startsWith('onChatParticipant:')));
+
+    const agentMd = await fs.readFile(path.join(process.cwd(), '.github', 'agents', 'sdd.agent.md'), 'utf-8');
+    assert.match(agentMd, /sddPipeline/);
+  });
+});
