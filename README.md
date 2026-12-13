@@ -110,8 +110,16 @@ The harness reads `sdd.config.json` from the workspace root (falling back to the
 }
 ```
 
-## Customizing Roles & Skills
+## Customizing Roles & Skills (Agent Skills Open Standard)
 
 - **Roles** (`.agent/roles/`): Edit `architect.md`, `developer.md`, and `reviewer.md` to match your project's architecture and conventions.
-- **Skills** (`.agent/skills/<skill-name>/SKILL.md`): Add domain-specific coding standards and reference them in `sdd.config.json` under `rolePolicies`.
+- **Skills** (`.agent/skills/<skill-name>/`): Skills follow the [Agent Skills Open Standard](https://agentskills.io) with 3-tier progressive disclosure:
+  ```text
+  .agent/skills/<skill-name>/
+  ├── SKILL.md       # Required: YAML frontmatter (name, description, optional license/compatibility/metadata/allowed-tools) + instructions
+  ├── references/    # Optional: Detailed docs loaded on demand via load_skill(skillName, resourcePath)
+  ├── scripts/       # Optional: Executable helper scripts
+  └── assets/        # Optional: Templates or static assets
+  ```
+  The folder name must be lowercase alphanumeric with single hyphens and match the `name` field in `SKILL.md` frontmatter.
 - **MCP Servers**: Add project-specific MCP servers in `.mcp.json` as needed.

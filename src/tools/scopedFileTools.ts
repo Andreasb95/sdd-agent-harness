@@ -2,7 +2,7 @@ import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
 import { z } from 'zod';
 import { ToolDefinition } from '../core/hostAdapter';
-import { loadSkillContent } from '../core/skillLoader';
+import { loadSkillContent, loadSkillResource } from '../core/skillLoader';
 
 const WriteInputSchema = z.object({
   filePath: z.string(),
@@ -20,6 +20,7 @@ const ListFilesSchema = z.object({
 
 const LoadSkillSchema = z.object({
   skillName: z.string(),
+  resourcePath: z.string().optional(),
 });
 
 const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
@@ -77,10 +78,13 @@ export function createScopedTools(
   return [
     {
       name: 'load_skill',
-      description: `Load a specific SKILL.md from ${skillsDir}/ to get project coding standards.`,
+      description: `Load SKILL.md from ${skillsDir}/<skillName>/ (omit resourcePath) or load a bundled reference/script/asset on demand (pass resourcePath, e.g. "references/typescript-checklist.md").`,
       inputSchema: z.toJSONSchema(LoadSkillSchema) as Record<string, unknown>,
       execute: async (rawArgs) => {
-        const { skillName } = LoadSkillSchema.parse(rawArgs);
+        const { skillName, resourcePath } = LoadSkillSchema.parse(rawArgs);
+        if (resourcePath) {
+          return await loadSkillResource(workspaceRoot, skillName, resourcePath, skillsDir);
+        }
         return await loadSkillContent(workspaceRoot, skillName, skillsDir);
       },
     },

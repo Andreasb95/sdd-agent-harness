@@ -8,6 +8,12 @@ import { createSwarmPlanSchema, type WorkPackage } from '../src/config/schemas/s
 import { parseTscDiagnostics } from '../src/core/gates/typescriptGate';
 import { routeCompilerErrorsToPackages } from '../src/core/gates/errorRouter';
 import { createScopedTools, resolveSafePath } from '../src/tools/scopedFileTools';
+import {
+  discoverSkills,
+  loadSkillContent,
+  loadSkillResource,
+  parseSkillFrontmatter,
+} from '../src/core/skillLoader';
 
 describe('loadSddConfig', () => {
   it('falls back to typescript-node preset when sdd.config.json is missing', async () => {
@@ -228,5 +234,77 @@ describe('resolveSafePath and scoped tools', () => {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Agent Skills Open Standard (skillLoader)', () => {
+  it('parses all standard frontmatter fields including nested metadata', () => {
+    const md = [
+      '---',
+      'name: my-skill-1',
+      'description: "Validates inputs. Use when handling forms."',
+      'license: MIT',
+      'compatibility: Node.js >=20',
+      'metadata:',
+      '  author: team-core',
+      '  version: "1.2"',
+      'allowed-tools: load_skill read_project_file',
+      '---',
+      '# Body',
+    ].join('\r\n');
+
+    const { frontmatter, body } = parseSkillFrontmatter(md, 'my-skill-1');
+    assert.equal(frontmatter.name, 'my-skill-1');
+    assert.equal(frontmatter.description, 'Validates inputs. Use when handling forms.');
+    assert.equal(frontmatter.license, 'MIT');
+    assert.equal(frontmatter.compatibility, 'Node.js >=20');
+    assert.deepEqual(frontmatter.metadata, { author: 'team-core', version: '1.2' });
+    assert.equal(frontmatter['allowed-tools'], 'load_skill read_project_file');
+    assert.match(body, /# Body/);
+  });
+
+  it('rejects invalid skill names, directory mismatches, and missing descriptions', () => {
+    assert.throws(
+      () => parseSkillFrontmatter('---\nname: Bad_Name\ndescription: ok\n---\n'),
+      /lowercase alphanumeric/
+    );
+    assert.throws(
+      () => parseSkillFrontmatter('---\nname: --bad\ndescription: ok\n---\n'),
+      /lowercase alphanumeric/
+    );
+    assert.throws(
+      () => parseSkillFrontmatter('---\nname: alpha\ndescription: ok\n---\n', 'beta'),
+      /must match directory name/
+    );
+    assert.throws(
+      () => parseSkillFrontmatter('---\nname: alpha\n---\n'),
+      /description/
+    );
+  });
+
+  it('discovers workspace skills and supports progressive resource loading', async () => {
+    const skills = await discoverSkills(process.cwd());
+    assert.equal(skills.length, 2);
+
+    const tsSkill = skills.find((s) => s.name === 'typescript-clean-code');
+    assert.ok(tsSkill);
+    assert.equal(tsSkill.license, 'MIT');
+    assert.deepEqual(tsSkill.resources.references, ['references/typescript-checklist.md']);
+
+    const loaded = await loadSkillContent(process.cwd(), 'typescript-clean-code');
+    assert.match(loaded, /## Bundled Resources/);
+    assert.match(loaded, /references\/typescript-checklist\.md/);
+
+    const refContent = await loadSkillResource(
+      process.cwd(),
+      'typescript-clean-code',
+      'references/typescript-checklist.md'
+    );
+    assert.match(refContent, /TypeScript & Node\.js Clean Code Checklist/);
+
+    await assert.rejects(
+      () => loadSkillResource(process.cwd(), 'typescript-clean-code', '../node-testing-best-practices/SKILL.md'),
+      /Path traversal denied/
+    );
   });
 });
