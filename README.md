@@ -114,4 +114,4 @@ The harness reads `sdd.config.json` from the workspace root (falling back to the
 
 - **Roles** (`.agent/roles/`): Edit `architect.md`, `developer.md`, and `reviewer.md` to match your project's architecture and conventions.
 - **Skills** (`.agent/skills/<skill-name>/SKILL.md`): Add domain-specific coding standards and reference them in `sdd.config.json` under `rolePolicies`.
-- **MCP Servers**: Add project-specific MCP servers in `.mcp.json` or `.vscode/mcp.json` as needed.
+- **MCP Servers**: Add project-specific MCP servers in `.mcp.json` as needed.

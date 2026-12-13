@@ -3,4 +3,4 @@ dist/
 *.vsix
 .env
 .env.local
-.vscode/sf-intelligence-index.json
+.vscode/
