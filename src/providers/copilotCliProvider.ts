@@ -48,6 +48,7 @@ export function createCopilotCliProvider(
 
     const maxToolCalls = options?.maxToolIterations ?? defaultMaxToolIterations;
     let toolCalls = 0;
+    let toolResultInputTokens = 0;
 
     const systemContent = messages
       .filter((m) => m.role === 'system')
@@ -69,9 +70,14 @@ export function createCopilotCliProvider(
             throw new Error(`Tool iteration limit exceeded (${maxToolCalls}).`);
           }
           try {
-            return await t.execute(args);
+            const out = await t.execute(args);
+            const serialized = typeof out === 'string' ? out : JSON.stringify(out);
+            toolResultInputTokens += estimateTokens(serialized);
+            return out;
           } catch (err: any) {
-            return { error: err instanceof Error ? err.message : String(err) };
+            const payload = { error: err instanceof Error ? err.message : String(err) };
+            toolResultInputTokens += estimateTokens(JSON.stringify(payload));
+            return payload;
           }
         },
       })),
@@ -87,7 +93,8 @@ export function createCopilotCliProvider(
       return {
         content,
         usage: {
-          inputTokens: estimateTokens(messages.map((m) => m.content).join('\n')),
+          inputTokens:
+            estimateTokens(messages.map((m) => m.content).join('\n')) + toolResultInputTokens,
           outputTokens: estimateTokens(content),
           toolCalls,
           estimated: true,

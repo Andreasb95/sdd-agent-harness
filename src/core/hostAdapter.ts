@@ -33,6 +33,7 @@ export interface IdeHostAdapter {
   workspaceRoot: string;
   configPath?: string;
   config?: SddConfig;
+  resume?: boolean;
   signal?: AbortSignal;
   streamText(markdown: string): void;
   reportProgress(status: string): void;

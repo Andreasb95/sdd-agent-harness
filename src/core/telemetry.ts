@@ -183,6 +183,26 @@ export class PipelineTelemetry {
   }
 }
 
+export function isTransientApiError(err: unknown): boolean {
+  if (err instanceof PipelineAbortedError) return false;
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  const code =
+    err && typeof err === 'object' && 'code' in err ? String((err as { code?: unknown }).code).toLowerCase() : '';
+  const status =
+    err && typeof err === 'object' && 'status' in err ? Number((err as { status?: unknown }).status) : NaN;
+
+  if ([429, 502, 503, 504, 529].includes(status)) return true;
+  if (['econnreset', 'etimedout', 'eai_again', 'epipe'].includes(code)) return true;
+
+  return /(429|rate.?limit|too many requests|502|503|504|529|overloaded|econnreset|etimedout|eai_again|fetch failed|temporarily unavailable)/i.test(
+    msg
+  );
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function invokeAdapterCompletion(
   adapter: IdeHostAdapter,
   phase: string,
@@ -193,22 +213,42 @@ export async function invokeAdapterCompletion(
     maxToolIterations?: number;
     telemetry?: PipelineTelemetry;
     maxTotalEstimatedTokens?: number;
+    maxTransientRetries?: number;
+    retryBaseDelayMs?: number;
   }
 ): Promise<string> {
   assertNotAborted(adapter);
 
+  const maxTransientRetries = options?.maxTransientRetries ?? 2;
+  const retryBaseDelayMs = options?.retryBaseDelayMs ?? 500;
+
   const start = Date.now();
-  let content: string;
+  let content = '';
   let usage: CompletionUsage | undefined;
 
-  if (adapter.generateCompletionDetailed) {
-    const res = await adapter.generateCompletionDetailed(messages, tools, tier, {
-      maxToolIterations: options?.maxToolIterations,
-    });
-    content = res.content;
-    usage = res.usage;
-  } else {
-    content = await adapter.generateCompletion(messages, tools, tier);
+  for (let retry = 0; ; retry++) {
+    assertNotAborted(adapter);
+    try {
+      if (adapter.generateCompletionDetailed) {
+        const res = await adapter.generateCompletionDetailed(messages, tools, tier, {
+          maxToolIterations: options?.maxToolIterations,
+        });
+        content = res.content;
+        usage = res.usage;
+      } else {
+        content = await adapter.generateCompletion(messages, tools, tier);
+      }
+      break;
+    } catch (err: unknown) {
+      if (retry >= maxTransientRetries || !isTransientApiError(err)) {
+        throw err;
+      }
+      const delayMs = retryBaseDelayMs * 2 ** retry;
+      adapter.reportProgress(
+        `⏳ Transient API error in ${phase} — retrying (${retry + 1}/${maxTransientRetries}) in ${delayMs}ms...`
+      );
+      await sleep(delayMs);
+    }
   }
 
   assertNotAborted(adapter);

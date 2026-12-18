@@ -15,11 +15,13 @@ Use this repository as a reusable template for new software projects. Each proje
 
 ## Token & Cost Optimizations
 
-- **Targeted edits (`edit_project_file`)**: Developers apply search/replace patches instead of rewriting entire files during repairs.
-- **Scoped discovery (`search_project_files`, bounded `read_project_file` / `list_project_files`)**: Line-range reads and character/file caps prevent oversized context bloat.
+- **Targeted & atomic batch edits (`edit_project_file`)**: Developers apply single or multi-hunk search/replace patches in a single LLM turn instead of rewriting entire files during repairs.
+- **Scoped discovery (`search_project_files`, bounded `read_project_file` / `list_project_files`)**: Line-range reads, character/file caps, and pre-injected workspace trees prevent oversized context bloat and extra Architect roundtrips.
+- **Context compaction & parallel read-only tools**: In VS Code, stale `read_project_file` outputs for the same file are replaced with compact stubs, and read-only tool batches execute concurrently.
 - **Pre-loaded required skills**: Required developer skills are injected once into a shared system prompt across parallel workers to eliminate extra tool roundtrips and maximize prompt caching.
-- **Compact schemas & fast-tier retries**: The Architect receives a minified JSON Schema, and pure JSON syntax errors retry on the `fast` model tier.
-- **Smart repair loop**: Only broken packages are re-run (without losing completed upstream summaries), and `typescript` test stack traces are parsed back to owning packages.
+- **Compact schemas, clean revisions & balanced JSON parsing**: The minified `SwarmPlan` schema lives once in the cached system prompt, revisions reset stale retry turns, prose braces are handled cleanly, and syntax errors retry on the `fast` tier.
+- **Smart repair loop & generic gate routing**: Only broken packages are re-run (without losing completed upstream summaries), errors are deduplicated/capped per package, and both `typescript` and `command` gates parse file paths (Node/TS, Python, Go, Rust, Java, Apex) for auto-repair.
+- **Interactive review gate, retries & checkpoint/resume**: Both CLI and VS Code support **Approve / Revise with Feedback / Cancel** and live `onToolActivity` updates. Transient API errors (`429`/5xx/network) retry with exponential backoff, and `--resume` continues from `.sdd-state.json`.
 - **Configurable budgets (`limits`)**: Set `maxToolIterations`, `maxReadChars`, `maxListFiles`, `maxSummaryChars`, and optional `maxTotalEstimatedTokens` in `sdd.config.json`.
 
 ## Quick Start
@@ -36,6 +38,8 @@ Run via CLI:
 node dist/cli.js "Add a rate limiter utility with unit tests" --yes
 # or with a custom config file:
 node dist/cli.js "Implement user service" --config ./sdd.config.json
+# resume an interrupted run from .sdd-state.json:
+node dist/cli.js "Implement user service" --resume
 ```
 
 ### VS Code Copilot Chat & Command Palette

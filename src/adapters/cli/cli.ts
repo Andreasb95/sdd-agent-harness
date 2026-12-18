@@ -6,6 +6,7 @@ import { runFullSDDPipeline } from '../../core/sddOrchestrator';
 async function main() {
   const args = process.argv.slice(2);
   const autoApprove = args.includes('--yes') || args.includes('-y');
+  const resume = args.includes('--resume');
   const configIdx = args.indexOf('--config');
   const configPath = configIdx !== -1 ? args[configIdx + 1] : undefined;
 
@@ -14,7 +15,7 @@ async function main() {
     .join(' ');
 
   if (!prompt) {
-    console.error('Usage: sdd "Describe your task" [--config sdd.config.json] [--yes]');
+    console.error('Usage: sdd "Describe your task" [--config sdd.config.json] [--yes] [--resume]');
     process.exit(1);
   }
 
@@ -23,7 +24,14 @@ async function main() {
   const provider = createCopilotCliProvider(sddConfig.models, sddConfig.limits.maxToolIterations);
 
   try {
-    const adapter = new CliHostAdapter(workspaceRoot, configPath, autoApprove, provider, sddConfig);
+    const adapter = new CliHostAdapter(
+      workspaceRoot,
+      configPath,
+      autoApprove,
+      provider,
+      sddConfig,
+      resume
+    );
     await runFullSDDPipeline(prompt, adapter);
   } finally {
     await provider.dispose();

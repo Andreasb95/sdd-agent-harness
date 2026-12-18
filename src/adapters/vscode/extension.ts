@@ -1,11 +1,25 @@
 import * as vscode from 'vscode';
 import { loadSddConfig } from '../../config/sddConfig';
-import { ChatMessage, IdeHostAdapter, ToolDefinition } from '../../core/hostAdapter';
+import {
+  ChatMessage,
+  IdeHostAdapter,
+  ReviewGateResult,
+  ToolActivityUpdate,
+  ToolDefinition,
+} from '../../core/hostAdapter';
 import { runFullSDDPipeline } from '../../core/sddOrchestrator';
 import { estimateTokens, type CompletionResult } from '../../core/telemetry';
 
 const PIPELINE_TOOL_NAME = 'sdd-agent-harness_runPipeline';
 const PIPELINE_COMMAND_ID = 'sdd-agent-harness.runPipeline';
+const MAX_CHAT_TOOL_RETURN_CHARS = 12_000;
+
+const READ_ONLY_TOOLS = new Set([
+  'read_project_file',
+  'search_project_files',
+  'list_project_files',
+  'load_skill',
+]);
 
 export interface RunPipelineToolInput {
   prompt: string;
@@ -16,6 +30,40 @@ interface VsCodeAdapterOptions {
   configPath?: string;
   toolInvocationToken?: vscode.ChatParticipantToolToken;
   progressReporter?: vscode.Progress<{ message?: string }>;
+}
+
+function normalizePosix(p: string): string {
+  return p.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+async function countMessagesTokens(
+  model: vscode.LanguageModelChat,
+  messages: vscode.LanguageModelChatMessage[],
+  token: vscode.CancellationToken
+): Promise<number> {
+  try {
+    let total = 0;
+    for (const msg of messages) {
+      total += await model.countTokens(msg, token);
+    }
+    return total;
+  } catch {
+    let chars = 0;
+    for (const msg of messages) {
+      for (const part of msg.content) {
+        if (part instanceof vscode.LanguageModelTextPart) {
+          chars += part.value.length;
+        } else if (part instanceof vscode.LanguageModelToolResultPart) {
+          for (const inner of part.content) {
+            if (inner instanceof vscode.LanguageModelTextPart) {
+              chars += inner.value.length;
+            }
+          }
+        }
+      }
+    }
+    return Math.ceil(chars / 4);
+  }
 }
 
 async function createVsCodeHostAdapter(
@@ -38,7 +86,7 @@ async function createVsCodeHostAdapter(
     const activeModel = model ?? (await vscode.lm.selectChatModels({ vendor: 'copilot' }))[0];
     if (!activeModel) throw new Error('No Copilot model available.');
 
-    const lmMessages = messages.map((m) =>
+    const lmMessages: vscode.LanguageModelChatMessage[] = messages.map((m) =>
       m.role === 'assistant'
         ? vscode.LanguageModelChatMessage.Assistant(m.content)
         : vscode.LanguageModelChatMessage.User(m.content)
@@ -51,14 +99,53 @@ async function createVsCodeHostAdapter(
     }));
 
     const maxIterations = callOptions?.maxToolIterations ?? sddConfig.limits.maxToolIterations;
-    let estimatedInputTokens = estimateTokens(messages.map((m) => m.content).join('\n'));
-    let estimatedOutputTokens = 0;
+    // Track prior read_project_file tool results per file so stale contents can be compacted before resending.
+    const priorReadEntries = new Map<
+      string,
+      Array<{ msgIndex: number; partIndex: number; callId: string }>
+    >();
+    let cumulativeInputTokens = 0;
+    let cumulativeOutputTokens = 0;
     let toolCalls = 0;
+
+    const compactPriorReads = (filePath: string) => {
+      const normalized = normalizePosix(filePath);
+      const entries = priorReadEntries.get(normalized);
+      if (!entries || entries.length === 0) return;
+
+      for (const entry of entries) {
+        const msg = lmMessages[entry.msgIndex];
+        if (!msg) continue;
+        const clonedParts: Array<
+          vscode.LanguageModelTextPart | vscode.LanguageModelToolResultPart | vscode.LanguageModelDataPart
+        > = [];
+        for (let idx = 0; idx < msg.content.length; idx++) {
+          const part = msg.content[idx];
+          if (idx === entry.partIndex && part instanceof vscode.LanguageModelToolResultPart) {
+            clonedParts.push(
+              new vscode.LanguageModelToolResultPart(entry.callId, [
+                new vscode.LanguageModelTextPart(`[Superseded by newer read/edit of ${normalized}]`),
+              ])
+            );
+          } else if (
+            part instanceof vscode.LanguageModelTextPart ||
+            part instanceof vscode.LanguageModelToolResultPart ||
+            part instanceof vscode.LanguageModelDataPart
+          ) {
+            clonedParts.push(part);
+          }
+        }
+        lmMessages[entry.msgIndex] = vscode.LanguageModelChatMessage.User(clonedParts);
+      }
+      priorReadEntries.delete(normalized);
+    };
 
     for (let iteration = 0; iteration < maxIterations; iteration++) {
       if (token.isCancellationRequested) {
         throw new Error('Operation cancelled by user.');
       }
+
+      cumulativeInputTokens += await countMessagesTokens(activeModel, lmMessages, token);
 
       const response = await activeModel.sendRequest(lmMessages, { tools: lmTools }, token);
       let text = '';
@@ -69,14 +156,14 @@ async function createVsCodeHostAdapter(
         else if (part instanceof vscode.LanguageModelToolCallPart) calls.push(part);
       }
 
-      estimatedOutputTokens += estimateTokens(text);
+      cumulativeOutputTokens += estimateTokens(text);
 
       if (calls.length === 0) {
         return {
           content: text,
           usage: {
-            inputTokens: estimatedInputTokens,
-            outputTokens: estimatedOutputTokens,
+            inputTokens: cumulativeInputTokens,
+            outputTokens: cumulativeOutputTokens,
             toolCalls,
             estimated: true,
           },
@@ -84,14 +171,12 @@ async function createVsCodeHostAdapter(
       }
 
       lmMessages.push(vscode.LanguageModelChatMessage.Assistant(calls));
-      const results: vscode.LanguageModelToolResultPart[] = [];
 
-      for (const call of calls) {
+      const executeCall = async (call: vscode.LanguageModelToolCallPart) => {
         if (token.isCancellationRequested) {
           throw new Error('Operation cancelled by user.');
         }
 
-        toolCalls++;
         const tool = tools.find((t) => t.name === call.name);
         let out: unknown;
         if (!tool) {
@@ -103,9 +188,40 @@ async function createVsCodeHostAdapter(
             out = { error: err instanceof Error ? err.message : String(err) };
           }
         }
+        return { call, serialized: typeof out === 'string' ? out : JSON.stringify(out) };
+      };
 
-        const serialized = typeof out === 'string' ? out : JSON.stringify(out);
-        estimatedInputTokens += estimateTokens(serialized);
+      const allReadOnly = calls.length > 1 && calls.every((c) => READ_ONLY_TOOLS.has(c.name));
+      const executed = allReadOnly
+        ? await Promise.all(calls.map(executeCall))
+        : [];
+
+      if (!allReadOnly) {
+        for (const call of calls) {
+          executed.push(await executeCall(call));
+        }
+      }
+
+      toolCalls += executed.length;
+      const results: vscode.LanguageModelToolResultPart[] = [];
+      const newMsgIndex = lmMessages.length;
+
+      for (let partIndex = 0; partIndex < executed.length; partIndex++) {
+        const { call, serialized } = executed[partIndex];
+        const inputObj =
+          call.input && typeof call.input === 'object' ? (call.input as Record<string, unknown>) : undefined;
+        const relFile = typeof inputObj?.filePath === 'string' ? inputObj.filePath : undefined;
+
+        if (relFile && (call.name === 'read_project_file' || call.name === 'edit_project_file' || call.name === 'write_project_file')) {
+          compactPriorReads(relFile);
+          if (call.name === 'read_project_file') {
+            const normalized = normalizePosix(relFile);
+            priorReadEntries.set(normalized, [
+              ...(priorReadEntries.get(normalized) ?? []),
+              { msgIndex: newMsgIndex, partIndex, callId: call.callId },
+            ]);
+          }
+        }
 
         results.push(
           new vscode.LanguageModelToolResultPart(call.callId, [
@@ -134,6 +250,16 @@ async function createVsCodeHostAdapter(
       outputChannel.appendLine(`\n[Status] ${status}`);
       options.progressReporter?.report({ message: status });
     },
+    onToolActivity: (activity: ToolActivityUpdate) => {
+      const scope = activity.packageId ? `${activity.role}:${activity.packageId}` : activity.role;
+      if (activity.status === 'running') {
+        const msg = `[${scope}] ${activity.toolName} (${activity.summary})`;
+        outputChannel.appendLine(`  -> ${msg}`);
+        options.progressReporter?.report({ message: msg });
+      } else if (activity.status === 'error') {
+        outputChannel.appendLine(`  ✖ [${scope}] ${activity.toolName} failed (${activity.durationMs ?? 0}ms)`);
+      }
+    },
     requestApproval: async (title, description) => {
       const choice = await vscode.window.showInformationMessage(
         `${title}: ${description}`,
@@ -141,6 +267,32 @@ async function createVsCodeHostAdapter(
         'Approve'
       );
       return choice === 'Approve';
+    },
+    requestReviewGate: async (title, description): Promise<ReviewGateResult> => {
+      const choice = await vscode.window.showInformationMessage(
+        `${title}: ${description}`,
+        { modal: true },
+        'Approve',
+        'Revise with Feedback'
+      );
+
+      if (choice === 'Approve') {
+        return { action: 'approve' };
+      }
+
+      if (choice === 'Revise with Feedback') {
+        const feedback = await vscode.window.showInputBox({
+          title: 'Revise SwarmPlan',
+          prompt: 'Describe what the Architect should change:',
+          ignoreFocusOut: true,
+        });
+        if (!feedback || !feedback.trim()) {
+          return { action: 'cancel' };
+        }
+        return { action: 'revise', feedback: feedback.trim() };
+      }
+
+      return { action: 'cancel' };
     },
     getExternalTools: () =>
       vscode.lm.tools
@@ -194,8 +346,14 @@ export function activate(context: vscode.ExtensionContext) {
       );
 
       await runFullSDDPipeline(options.input.prompt, adapter);
+      const transcript = adapter.getTranscript() || 'SDD swarm pipeline completed.';
+      const compactReturn =
+        transcript.length > MAX_CHAT_TOOL_RETURN_CHARS
+          ? `${transcript.slice(0, MAX_CHAT_TOOL_RETURN_CHARS)}\n\n... [truncated; see "SDD Agent Harness" Output Channel for full log]`
+          : transcript;
+
       return new vscode.LanguageModelToolResult([
-        new vscode.LanguageModelTextPart(adapter.getTranscript() || 'SDD swarm pipeline completed.'),
+        new vscode.LanguageModelTextPart(compactReturn),
       ]);
     },
   });

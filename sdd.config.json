@@ -5,6 +5,7 @@
   "specialties": ["backend", "frontend", "core", "tests"],
   "maxPackages": 6,
   "maxConcurrency": 3,
+  "maxJsonAttempts": 3,
   "maxRepairAttempts": 3,
   "rolesDir": ".agent/roles",
   "skillsDir": ".agent/skills",
