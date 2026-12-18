@@ -1,5 +1,95 @@
 import type { ChatMessage, IdeHostAdapter, ToolDefinition } from './hostAdapter';
 
+export class PipelineAbortedError extends Error {
+  constructor(message = 'Workflow aborted by user.') {
+    super(message);
+    this.name = 'PipelineAbortedError';
+  }
+}
+
+export function assertNotAborted(adapter: IdeHostAdapter): void {
+  if (adapter.signal?.aborted || adapter.isCancelled?.()) {
+    throw new PipelineAbortedError();
+  }
+}
+
+let toolCallCounter = 0;
+
+function summarizeToolArgs(toolName: string, args: unknown): string {
+  if (!args || typeof args !== 'object') return toolName;
+  const obj = args as Record<string, unknown>;
+  if (typeof obj.path === 'string') return obj.path;
+  if (typeof obj.filePath === 'string') return obj.filePath;
+  if (typeof obj.query === 'string') return `search:${obj.query.slice(0, 40)}`;
+  if (typeof obj.skillName === 'string') {
+    const sub =
+      typeof obj.resourcePath === 'string' && obj.resourcePath
+        ? obj.resourcePath
+        : typeof obj.subPath === 'string' && obj.subPath
+          ? obj.subPath
+          : '';
+    return sub ? `${obj.skillName}/${sub}` : obj.skillName;
+  }
+  return toolName;
+}
+
+export function wrapToolsWithTelemetry(
+  adapter: IdeHostAdapter,
+  role: string,
+  tools: ToolDefinition[],
+  packageId?: string
+): ToolDefinition[] {
+  if (!adapter.onToolActivity && !adapter.signal && !adapter.isCancelled) {
+    return tools;
+  }
+
+  return tools.map((tool) => ({
+    ...tool,
+    execute: async (args: unknown) => {
+      assertNotAborted(adapter);
+      const id = `tool-${++toolCallCounter}`;
+      const summary = summarizeToolArgs(tool.name, args);
+      const start = Date.now();
+      adapter.onToolActivity?.({
+        id,
+        role,
+        packageId,
+        toolName: tool.name,
+        summary,
+        status: 'running',
+        timestamp: new Date().toISOString(),
+      });
+
+      try {
+        const result = await tool.execute(args);
+        adapter.onToolActivity?.({
+          id,
+          role,
+          packageId,
+          toolName: tool.name,
+          summary,
+          status: 'done',
+          durationMs: Date.now() - start,
+          timestamp: new Date().toISOString(),
+        });
+        return result;
+      } catch (err: unknown) {
+        adapter.onToolActivity?.({
+          id,
+          role,
+          packageId,
+          toolName: tool.name,
+          summary,
+          status: 'error',
+          durationMs: Date.now() - start,
+          timestamp: new Date().toISOString(),
+        });
+        throw err;
+      }
+    },
+  }));
+}
+
 export interface CompletionUsage {
   inputTokens: number;
   outputTokens: number;
@@ -105,9 +195,7 @@ export async function invokeAdapterCompletion(
     maxTotalEstimatedTokens?: number;
   }
 ): Promise<string> {
-  if (adapter.isCancelled?.()) {
-    throw new Error('Operation cancelled by user.');
-  }
+  assertNotAborted(adapter);
 
   const start = Date.now();
   let content: string;
@@ -123,9 +211,7 @@ export async function invokeAdapterCompletion(
     content = await adapter.generateCompletion(messages, tools, tier);
   }
 
-  if (adapter.isCancelled?.()) {
-    throw new Error('Operation cancelled by user.');
-  }
+  assertNotAborted(adapter);
 
   const durationMs = Date.now() - start;
   const resolvedUsage: CompletionUsage = usage ?? {

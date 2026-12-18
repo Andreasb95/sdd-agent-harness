@@ -9,3 +9,38 @@ export const ROLE_POLICIES: Record<SddRole, RolePolicy> = PRESETS['typescript-no
 export function isToolAllowed(toolName: string, patterns: string[]): boolean {
   return patterns.some((p) => (p.endsWith('*') ? toolName.startsWith(p.slice(0, -1)) : toolName === p));
 }
+
+export type ModelTier = 'fast' | 'standard' | 'reasoning';
+
+export interface TierResolutionOptions {
+  complexity?: 'low' | 'medium' | 'high';
+  hasRetryFeedback?: boolean;
+  attempt?: number;
+}
+
+export function resolveEffectiveTier(
+  role: SddRole,
+  options?: TierResolutionOptions,
+  baseTierOverride?: ModelTier
+): ModelTier {
+  if (role === 'architect') return 'reasoning';
+
+  const complexity = options?.complexity ?? 'medium';
+  const isRetry = Boolean(options?.hasRetryFeedback) || (options?.attempt !== undefined && options.attempt > 1);
+
+  if (role === 'developer') {
+    if (isRetry) {
+      return complexity === 'low' ? 'standard' : 'reasoning';
+    }
+    if (complexity === 'low') return 'fast';
+    if (complexity === 'high') return 'reasoning';
+    return 'standard';
+  }
+
+  if (role === 'reviewer') {
+    if (complexity === 'low' && !isRetry) return 'standard';
+    return 'reasoning';
+  }
+
+  return baseTierOverride ?? 'standard';
+}

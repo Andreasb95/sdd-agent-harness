@@ -21,7 +21,8 @@ export interface CopilotCliProvider {
 
 export function createCopilotCliProvider(
   models: ModelConfig = PRESETS['typescript-node'].models,
-  defaultMaxToolIterations = 20
+  defaultMaxToolIterations = 20,
+  providerOptions?: { modelOverride?: string }
 ): CopilotCliProvider {
   const client = new CopilotClient();
 
@@ -37,6 +38,14 @@ export function createCopilotCliProvider(
       reasoning: models.reasoning,
     };
 
+    const perTierEnv = process.env[`SDD_MODEL_${tier.toUpperCase()}`];
+    const override =
+      perTierEnv?.trim() ||
+      (tier !== 'fast'
+        ? providerOptions?.modelOverride || process.env.SDD_MODEL || process.env.COPILOT_MODEL
+        : undefined);
+    const chosenModel = override?.trim() || modelMap[tier];
+
     const maxToolCalls = options?.maxToolIterations ?? defaultMaxToolIterations;
     let toolCalls = 0;
 
@@ -47,7 +56,7 @@ export function createCopilotCliProvider(
     const conversationalMessages = messages.filter((m) => m.role !== 'system');
 
     const session = await client.createSession({
-      model: modelMap[tier],
+      model: chosenModel,
       onPermissionRequest: approveAll,
       ...(systemContent ? { systemMessage: { mode: 'append' as const, content: systemContent } } : {}),
       tools: tools.map((t) => ({

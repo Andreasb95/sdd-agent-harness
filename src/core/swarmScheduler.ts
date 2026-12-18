@@ -1,14 +1,21 @@
-import { WorkPackage } from '../config/schemas/swarmPlan';
+import { ComplexityLevel, WorkPackage } from '../config/schemas/swarmPlan';
 import { IdeHostAdapter, ChatMessage } from './hostAdapter';
-import { RolePolicy, isToolAllowed } from '../config/agentPolicies';
+import { RolePolicy, isToolAllowed, resolveEffectiveTier } from '../config/agentPolicies';
 import type { LimitsConfig } from '../config/sddConfig';
 import { createScopedTools } from '../tools/scopedFileTools';
-import { invokeAdapterCompletion, type PipelineTelemetry } from './telemetry';
+import {
+  assertNotAborted,
+  invokeAdapterCompletion,
+  wrapToolsWithTelemetry,
+  type PipelineTelemetry,
+} from './telemetry';
 
 export interface SwarmSchedulerOptions {
   maxConcurrency: number;
   developerPolicy: RolePolicy;
   skillsDir: string;
+  complexity?: ComplexityLevel;
+  attempt?: number;
   initialCompletedSummaries?: Map<string, string>;
   developerSkillContext?: string;
   limits?: LimitsConfig;
@@ -44,11 +51,7 @@ export async function runDependencyAwareSwarm(
     : developerRoleMd;
 
   while ((remaining.size > 0 || running.size > 0) && !firstError) {
-    if (adapter.isCancelled?.()) {
-      firstError = new Error('Operation cancelled by user.');
-      break;
-    }
-
+    assertNotAborted(adapter);
     const ready = Array.from(remaining.values()).filter((pkg) =>
       pkg.dependsOn.every((depId) => completedSummaries.has(depId))
     );
@@ -62,10 +65,7 @@ export async function runDependencyAwareSwarm(
       remaining.delete(pkg.id);
 
       const task = (async () => {
-        if (adapter.isCancelled?.()) {
-          throw new Error('Operation cancelled by user.');
-        }
-
+        assertNotAborted(adapter);
         adapter.reportProgress(`🐝 [${pkg.specialty}] starting: ${pkg.title}...`);
 
         const upstream =
@@ -84,6 +84,17 @@ export async function runDependencyAwareSwarm(
           ...(adapter.getExternalTools?.() ?? []),
         ].filter((t) => isToolAllowed(t.name, policy.allowedTools));
 
+        const trackedTools = wrapToolsWithTelemetry(adapter, 'developer', allTools, pkg.id);
+        const effectiveTier = resolveEffectiveTier(
+          'developer',
+          {
+            complexity: options.complexity,
+            attempt: options.attempt,
+            hasRetryFeedback: pkg.instructions.includes('FIX THESE VERIFICATION ERRORS'),
+          },
+          policy.tier
+        );
+
         const messages: ChatMessage[] = [
           { role: 'system', content: sharedSystemPrompt },
           {
@@ -100,8 +111,8 @@ export async function runDependencyAwareSwarm(
           adapter,
           `${phasePrefix}:${pkg.id}`,
           messages,
-          allTools,
-          policy.tier,
+          trackedTools,
+          effectiveTier,
           {
             maxToolIterations: options.limits?.maxToolIterations,
             telemetry: options.telemetry,

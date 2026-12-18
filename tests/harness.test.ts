@@ -4,11 +4,12 @@ import * as fs from 'node:fs/promises';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { loadSddConfig } from '../src/config/sddConfig';
+import { resolveEffectiveTier } from '../src/config/agentPolicies';
 import { createSwarmPlanSchema, type WorkPackage } from '../src/config/schemas/swarmPlan';
 import { parseTestFailurePaths, parseTscDiagnostics } from '../src/core/gates/typescriptGate';
 import { routeCompilerErrorsToPackages } from '../src/core/gates/errorRouter';
 import { runDependencyAwareSwarm } from '../src/core/swarmScheduler';
-import { PipelineTelemetry } from '../src/core/telemetry';
+import { assertNotAborted, PipelineAbortedError, PipelineTelemetry } from '../src/core/telemetry';
 import { PRESETS } from '../src/config/presets';
 import type { IdeHostAdapter } from '../src/core/hostAdapter';
 import { createScopedTools, resolveSafePath, type SearchMatch } from '../src/tools/scopedFileTools';
@@ -569,7 +570,7 @@ describe('swarmScheduler repair continuity and cancellation', () => {
             skillsDir: '.agent/skills',
           }
         ),
-      /cancelled/i
+      PipelineAbortedError
     );
   });
 });
@@ -611,5 +612,33 @@ describe('PipelineTelemetry and limits config', () => {
     assert.match(md, /Pipeline Telemetry/);
     assert.match(md, /Architect#1/);
     assert.match(md, /~400/);
+  });
+});
+
+describe('Harness Best Practices (tier routing, retries, cancellation)', () => {
+  it('resolveEffectiveTier routes cheap models for low complexity and escalates on high or retry', () => {
+    assert.equal(resolveEffectiveTier('architect'), 'reasoning');
+    assert.equal(resolveEffectiveTier('developer', { complexity: 'low' }), 'fast');
+    assert.equal(resolveEffectiveTier('developer', { complexity: 'medium' }), 'standard');
+    assert.equal(resolveEffectiveTier('developer', { complexity: 'high' }), 'reasoning');
+    assert.equal(resolveEffectiveTier('developer', { complexity: 'low', hasRetryFeedback: true }), 'standard');
+    assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', attempt: 2 }), 'reasoning');
+    assert.equal(resolveEffectiveTier('reviewer', { complexity: 'low' }), 'standard');
+    assert.equal(resolveEffectiveTier('reviewer', { complexity: 'high' }), 'reasoning');
+  });
+
+  it('assertNotAborted throws PipelineAbortedError when AbortSignal is aborted', () => {
+    const ac = new AbortController();
+    const adapter = {
+      workspaceRoot: process.cwd(),
+      signal: ac.signal,
+      streamText: () => {},
+      reportProgress: () => {},
+      requestApproval: async () => true,
+      generateCompletion: async () => '',
+    };
+    assertNotAborted(adapter);
+    ac.abort();
+    assert.throws(() => assertNotAborted(adapter), PipelineAbortedError);
   });
 });

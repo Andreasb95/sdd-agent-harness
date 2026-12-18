@@ -13,13 +13,32 @@ export interface ToolDefinition {
   execute: (args: unknown) => Promise<unknown>;
 }
 
+export interface ReviewGateResult {
+  action: 'approve' | 'revise' | 'cancel';
+  feedback?: string;
+}
+
+export interface ToolActivityUpdate {
+  id: string;
+  role: string;
+  packageId?: string;
+  toolName: string;
+  summary: string;
+  status: 'running' | 'done' | 'error';
+  durationMs?: number;
+  timestamp: string;
+}
+
 export interface IdeHostAdapter {
   workspaceRoot: string;
   configPath?: string;
   config?: SddConfig;
+  signal?: AbortSignal;
   streamText(markdown: string): void;
   reportProgress(status: string): void;
+  onToolActivity?(activity: ToolActivityUpdate): void;
   requestApproval(title: string, description: string): Promise<boolean>;
+  requestReviewGate?(title: string, description: string): Promise<ReviewGateResult>;
   isCancelled?(): boolean;
   generateCompletion(
     messages: ChatMessage[],
