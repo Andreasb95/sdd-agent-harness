@@ -21,6 +21,7 @@ export interface SwarmSchedulerOptions {
   limits?: LimitsConfig;
   telemetry?: PipelineTelemetry;
   phaseLabel?: string;
+  onPackageComplete?: (packageId: string, summary: string) => void | Promise<void>;
 }
 
 const DEFAULT_MAX_SUMMARY_CHARS = 1_200;
@@ -120,7 +121,9 @@ export async function runDependencyAwareSwarm(
           }
         );
 
-        completedSummaries.set(pkg.id, truncateSummary(summary, maxSummaryChars));
+        const truncatedSummary = truncateSummary(summary, maxSummaryChars);
+        completedSummaries.set(pkg.id, truncatedSummary);
+        await options.onPackageComplete?.(pkg.id, truncatedSummary);
         adapter.streamText(`- ✅ **${pkg.title}** (\`${pkg.id}\`) completed\n`);
       })()
         .catch((err) => {

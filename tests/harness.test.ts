@@ -638,7 +638,12 @@ describe('Harness Best Practices (tier routing, retries, cancellation)', () => {
     assert.equal(resolveEffectiveTier('developer', { complexity: 'low', hasRetryFeedback: true }), 'standard');
     assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', attempt: 2 }), 'reasoning');
     assert.equal(resolveEffectiveTier('reviewer', { complexity: 'low' }), 'standard');
+    assert.equal(resolveEffectiveTier('reviewer', { complexity: 'medium' }), 'standard');
     assert.equal(resolveEffectiveTier('reviewer', { complexity: 'high' }), 'reasoning');
+    assert.equal(resolveEffectiveTier('architect', undefined, 'standard'), 'standard');
+    assert.equal(resolveEffectiveTier('reviewer', { complexity: 'high' }, 'standard'), 'standard');
+    assert.equal(resolveEffectiveTier('developer', { complexity: 'medium' }, 'fast'), 'fast');
+    assert.equal(resolveEffectiveTier('developer', { complexity: 'medium', attempt: 2 }, 'fast'), 'standard');
   });
 
   it('assertNotAborted throws PipelineAbortedError when AbortSignal is aborted', () => {
@@ -921,5 +926,87 @@ if (!content.includes('return a + b;')) {
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Token & reliability improvements', () => {
+  it('supports ignoreCase and safe regex errors in search_project_files, and reports total lines on read truncation', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sdd-tools-opt-'));
+    try {
+      await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+      await fs.writeFile(
+        path.join(tmpDir, 'src', 'sample.ts'),
+        'export const AlphaToken = 1;\n' + 'const line = 2;\n'.repeat(120),
+        'utf-8'
+      );
+
+      const tools = createScopedTools(tmpDir, ['src/sample.ts'], '.agent/skills', {
+        maxReadChars: 120,
+      });
+      const searchTool = tools.find((t) => t.name === 'search_project_files')!;
+      const readTool = tools.find((t) => t.name === 'read_project_file')!;
+
+      const ciMatches = (await searchTool.execute({
+        query: 'alphatoken',
+        ignoreCase: true,
+      })) as Array<{ filePath: string; lineNumber: number }>;
+      assert.equal(ciMatches.length, 1);
+      assert.equal(ciMatches[0].filePath, 'src/sample.ts');
+
+      await assert.rejects(
+        () => searchTool.execute({ query: '[unclosed', isRegex: true }),
+        /Invalid regex/
+      );
+
+      const truncated = (await readTool.execute({ filePath: 'src/sample.ts' })) as string;
+      assert.match(truncated, /file has 122 lines/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('invokes onPackageComplete after each finished WorkPackage in swarmScheduler', async () => {
+    const completed: string[] = [];
+    const adapter = {
+      workspaceRoot: process.cwd(),
+      streamText: () => {},
+      reportProgress: () => {},
+      requestApproval: async () => true,
+      generateCompletion: async () => 'done',
+    };
+
+    await runDependencyAwareSwarm(
+      [
+        {
+          id: 'wp-1',
+          specialty: 'core',
+          title: 'First package',
+          instructions: 'Implement first package',
+          allowedFiles: ['src/a.ts'],
+          dependsOn: [],
+        },
+        {
+          id: 'wp-2',
+          specialty: 'tests',
+          title: 'Second package',
+          instructions: 'Implement second package',
+          allowedFiles: ['tests/a.test.ts'],
+          dependsOn: ['wp-1'],
+        },
+      ],
+      'Summary',
+      'Developer role',
+      adapter,
+      {
+        maxConcurrency: 2,
+        developerPolicy: PRESETS['typescript-node'].rolePolicies.developer,
+        skillsDir: '.agent/skills',
+        onPackageComplete: (id) => {
+          completed.push(id);
+        },
+      }
+    );
+
+    assert.deepEqual(completed, ['wp-1', 'wp-2']);
   });
 });

@@ -38,6 +38,7 @@ const SearchFilesSchema = z.object({
   query: z.string().min(1),
   dir: z.string().optional(),
   isRegex: z.boolean().optional(),
+  ignoreCase: z.boolean().optional(),
   maxMatches: z.number().int().min(1).max(100).optional(),
 });
 
@@ -210,11 +211,25 @@ export function createScopedTools(
       description: 'Search text or regex across project files to locate symbols without reading entire files.',
       inputSchema: z.toJSONSchema(SearchFilesSchema) as Record<string, unknown>,
       execute: async (rawArgs) => {
-        const { query, dir = '.', isRegex = false, maxMatches = 30 } = SearchFilesSchema.parse(rawArgs);
+        const {
+          query,
+          dir = '.',
+          isRegex = false,
+          ignoreCase = false,
+          maxMatches = 30,
+        } = SearchFilesSchema.parse(rawArgs);
         const root = path.resolve(workspaceRoot);
         const { files } = await collectWorkspaceFiles(root, { dir, maxDepth: 6 });
 
-        const regex = isRegex ? new RegExp(query) : null;
+        let regex: RegExp | null = null;
+        if (isRegex) {
+          try {
+            regex = new RegExp(query, ignoreCase ? 'i' : '');
+          } catch (err: unknown) {
+            throw new Error(`Invalid regex "${query}": ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        const needle = ignoreCase ? query.toLowerCase() : query;
         const matches: SearchMatch[] = [];
 
         for (const relFile of files) {
@@ -240,7 +255,11 @@ export function createScopedTools(
           const lines = content.split(/\r?\n/);
           for (let i = 0; i < lines.length; i++) {
             const line = lines[i];
-            const found = regex ? regex.test(line) : line.includes(query);
+            const found = regex
+              ? regex.test(line)
+              : ignoreCase
+                ? line.toLowerCase().includes(needle)
+                : line.includes(needle);
             if (found) {
               const trimmed = line.trim();
               matches.push({
@@ -280,7 +299,8 @@ export function createScopedTools(
         }
 
         if (content.length > maxReadChars) {
-          return `${content.slice(0, maxReadChars)}\n\n... [truncated at ${maxReadChars} chars; pass startLine/endLine to read a specific section]`;
+          const totalLines = raw.split(/\r?\n/).length;
+          return `${content.slice(0, maxReadChars)}\n\n... [truncated at ${maxReadChars} chars; file has ${totalLines} lines; pass startLine/endLine to read a specific section]`;
         }
 
         return content;

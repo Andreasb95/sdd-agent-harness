@@ -107,13 +107,21 @@ async function collectReviewDiffContext(
   let diffText = '';
   let gitAvailable = true;
   try {
-    const { stdout } = await execFileAsync('git', ['diff', '--no-color', '--', ...uniqueFiles], {
+    const { stdout } = await execFileAsync('git', ['diff', 'HEAD', '--no-color', '--', ...uniqueFiles], {
       cwd: workspaceRoot,
       timeout: 15_000,
     });
     diffText = stdout.trim();
   } catch {
-    gitAvailable = false;
+    try {
+      const { stdout } = await execFileAsync('git', ['diff', '--no-color', '--', ...uniqueFiles], {
+        cwd: workspaceRoot,
+        timeout: 15_000,
+      });
+      diffText = stdout.trim();
+    } catch {
+      gitAvailable = false;
+    }
   }
 
   if (!gitAvailable) {
@@ -242,7 +250,10 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
     // 1. ARCHITECT + ZOD VALIDATION + FEEDBACK-DRIVEN REVIEW GATE
     // Place the minified schema once in the system message for prompt caching & zero duplication on revisions.
     const swarmPlanSchema = createSwarmPlanSchema(config);
-    const jsonSchema = JSON.stringify(z.toJSONSchema(swarmPlanSchema));
+    const { $schema: _omitSchema, ...compactJsonSchema } = z.toJSONSchema(
+      swarmPlanSchema
+    ) as Record<string, unknown>;
+    const jsonSchema = JSON.stringify(compactJsonSchema);
     const archTools = wrapToolsWithTelemetry(
       adapter,
       'architect',
@@ -377,6 +388,18 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
   }
   const maxAttempts = gate ? Math.max(1, config.maxRepairAttempts) : 1;
 
+  let checkpointChain = Promise.resolve();
+  const persistCheckpoint = () => {
+    checkpointChain = checkpointChain.then(() =>
+      saveCheckpoint(adapter.workspaceRoot, {
+        prompt: userPrompt,
+        plan: plan!,
+        completedSummaries: Object.fromEntries(completedSummaries),
+      })
+    );
+    return checkpointChain;
+  };
+
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     assertNotAborted(adapter);
     if (activePackages.length > 0) {
@@ -396,6 +419,10 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
           limits: config.limits,
           telemetry,
           phaseLabel: attempt === 1 ? 'Swarm' : `Repair#${attempt - 1}`,
+          onPackageComplete: async (id, summary) => {
+            completedSummaries.set(id, summary);
+            await persistCheckpoint();
+          },
         }
       );
 
@@ -403,11 +430,7 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
         completedSummaries.set(id, summary);
       }
 
-      await saveCheckpoint(adapter.workspaceRoot, {
-        prompt: userPrompt,
-        plan,
-        completedSummaries: Object.fromEntries(completedSummaries),
-      });
+      await persistCheckpoint();
     }
 
     if (!gate) {
@@ -451,7 +474,7 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
       const errText = formatDedupedFailures(errs);
       return {
         ...pkg,
-        instructions: `${pkg.instructions}\n\nFIX THESE VERIFICATION ERRORS (prefer edit_project_file):\n${errText}`,
+        instructions: `Goal: ${pkg.title}\n\nFIX THESE VERIFICATION ERRORS (prefer edit_project_file on the failing lines):\n${errText}`,
       };
     });
   }

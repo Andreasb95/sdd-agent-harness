@@ -42,11 +42,8 @@ async function countMessagesTokens(
   token: vscode.CancellationToken
 ): Promise<number> {
   try {
-    let total = 0;
-    for (const msg of messages) {
-      total += await model.countTokens(msg, token);
-    }
-    return total;
+    const counts = await Promise.all(messages.map((msg) => model.countTokens(msg, token)));
+    return counts.reduce((sum, count) => sum + count, 0);
   } catch {
     let chars = 0;
     for (const msg of messages) {
@@ -99,21 +96,44 @@ async function createVsCodeHostAdapter(
     }));
 
     const maxIterations = callOptions?.maxToolIterations ?? sddConfig.limits.maxToolIterations;
-    // Track prior read_project_file tool results per file so stale contents can be compacted before resending.
+    // Track prior read_project_file tool results per file so stale/overlapping contents can be compacted before resending.
     const priorReadEntries = new Map<
       string,
-      Array<{ msgIndex: number; partIndex: number; callId: string }>
+      Array<{ msgIndex: number; partIndex: number; callId: string; startLine?: number; endLine?: number }>
     >();
     let cumulativeInputTokens = 0;
     let cumulativeOutputTokens = 0;
     let toolCalls = 0;
 
-    const compactPriorReads = (filePath: string) => {
+    const rangesOverlap = (
+      aStart: number | undefined,
+      aEnd: number | undefined,
+      bStart: number | undefined,
+      bEnd: number | undefined
+    ): boolean => {
+      const s1 = aStart ?? 1;
+      const e1 = aEnd ?? Number.POSITIVE_INFINITY;
+      const s2 = bStart ?? 1;
+      const e2 = bEnd ?? Number.POSITIVE_INFINITY;
+      return s1 <= e2 && s2 <= e1;
+    };
+
+    const compactPriorReads = (
+      filePath: string,
+      range?: { startLine?: number; endLine?: number }
+    ) => {
       const normalized = normalizePosix(filePath);
       const entries = priorReadEntries.get(normalized);
       if (!entries || entries.length === 0) return;
 
+      const remainingEntries: typeof entries = [];
       for (const entry of entries) {
+        const shouldCompact =
+          !range || rangesOverlap(entry.startLine, entry.endLine, range.startLine, range.endLine);
+        if (!shouldCompact) {
+          remainingEntries.push(entry);
+          continue;
+        }
         const msg = lmMessages[entry.msgIndex];
         if (!msg) continue;
         const clonedParts: Array<
@@ -137,7 +157,12 @@ async function createVsCodeHostAdapter(
         }
         lmMessages[entry.msgIndex] = vscode.LanguageModelChatMessage.User(clonedParts);
       }
-      priorReadEntries.delete(normalized);
+
+      if (remainingEntries.length > 0) {
+        priorReadEntries.set(normalized, remainingEntries);
+      } else {
+        priorReadEntries.delete(normalized);
+      }
     };
 
     for (let iteration = 0; iteration < maxIterations; iteration++) {
@@ -213,12 +238,17 @@ async function createVsCodeHostAdapter(
         const relFile = typeof inputObj?.filePath === 'string' ? inputObj.filePath : undefined;
 
         if (relFile && (call.name === 'read_project_file' || call.name === 'edit_project_file' || call.name === 'write_project_file')) {
-          compactPriorReads(relFile);
+          const startLine = typeof inputObj?.startLine === 'number' ? inputObj.startLine : undefined;
+          const endLine = typeof inputObj?.endLine === 'number' ? inputObj.endLine : undefined;
+          compactPriorReads(
+            relFile,
+            call.name === 'read_project_file' ? { startLine, endLine } : undefined
+          );
           if (call.name === 'read_project_file') {
             const normalized = normalizePosix(relFile);
             priorReadEntries.set(normalized, [
               ...(priorReadEntries.get(normalized) ?? []),
-              { msgIndex: newMsgIndex, partIndex, callId: call.callId },
+              { msgIndex: newMsgIndex, partIndex, callId: call.callId, startLine, endLine },
             ]);
           }
         }

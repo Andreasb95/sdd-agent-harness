@@ -23,12 +23,18 @@ export function resolveEffectiveTier(
   options?: TierResolutionOptions,
   baseTierOverride?: ModelTier
 ): ModelTier {
-  if (role === 'architect') return 'reasoning';
-
   const complexity = options?.complexity ?? 'medium';
   const isRetry = Boolean(options?.hasRetryFeedback) || (options?.attempt !== undefined && options.attempt > 1);
 
+  if (role === 'architect') {
+    return baseTierOverride ?? 'reasoning';
+  }
+
   if (role === 'developer') {
+    if (baseTierOverride && baseTierOverride !== 'standard') {
+      if (isRetry && baseTierOverride === 'fast') return 'standard';
+      return baseTierOverride;
+    }
     if (isRetry) {
       return complexity === 'low' ? 'standard' : 'reasoning';
     }
@@ -38,8 +44,11 @@ export function resolveEffectiveTier(
   }
 
   if (role === 'reviewer') {
-    if (complexity === 'low' && !isRetry) return 'standard';
-    return 'reasoning';
+    if (baseTierOverride && baseTierOverride !== 'reasoning') {
+      return baseTierOverride;
+    }
+    if (complexity === 'high' || isRetry) return 'reasoning';
+    return 'standard';
   }
 
   return baseTierOverride ?? 'standard';
