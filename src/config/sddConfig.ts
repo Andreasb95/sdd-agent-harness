@@ -34,6 +34,14 @@ export const VerificationGateConfigSchema = z.discriminatedUnion('type', [
   }),
 ]);
 
+export const LimitsConfigSchema = z.object({
+  maxToolIterations: z.number().int().min(1).max(100).default(20),
+  maxReadChars: z.number().int().min(1000).max(200_000).default(24_000),
+  maxListFiles: z.number().int().min(10).max(5_000).default(250),
+  maxSummaryChars: z.number().int().min(200).max(10_000).default(1_200),
+  maxTotalEstimatedTokens: z.number().int().positive().optional(),
+});
+
 export const SddConfigSchema = z.object({
   preset: z.enum(['typescript-node', 'custom']).default('typescript-node'),
   projectName: z.string().min(1).default('my-project'),
@@ -45,6 +53,7 @@ export const SddConfigSchema = z.object({
   rolesDir: z.string().min(1).default('.agent/roles'),
   skillsDir: z.string().min(1).default('.agent/skills'),
   models: ModelConfigSchema,
+  limits: LimitsConfigSchema,
   verificationGate: VerificationGateConfigSchema,
   rolePolicies: z.object({
     architect: RolePolicyConfigSchema,
@@ -54,6 +63,7 @@ export const SddConfigSchema = z.object({
 });
 
 export type ModelConfig = z.infer<typeof ModelConfigSchema>;
+export type LimitsConfig = z.infer<typeof LimitsConfigSchema>;
 export type RolePolicyConfig = z.infer<typeof RolePolicyConfigSchema>;
 export type VerificationGateConfig = z.infer<typeof VerificationGateConfigSchema>;
 export type SddConfig = z.infer<typeof SddConfigSchema>;
@@ -89,6 +99,11 @@ export async function loadSddConfig(workspaceRoot: string, configPath?: string):
       ? (rawUserConfig.models as Record<string, unknown>)
       : {};
 
+  const userLimits =
+    rawUserConfig.limits && typeof rawUserConfig.limits === 'object' && !Array.isArray(rawUserConfig.limits)
+      ? (rawUserConfig.limits as Record<string, unknown>)
+      : {};
+
   const userPolicies =
     rawUserConfig.rolePolicies &&
     typeof rawUserConfig.rolePolicies === 'object' &&
@@ -109,6 +124,7 @@ export async function loadSddConfig(workspaceRoot: string, configPath?: string):
     ...rawUserConfig,
     preset: presetName,
     models: { ...base.models, ...userModels },
+    limits: { ...base.limits, ...userLimits },
     verificationGate: rawUserConfig.verificationGate ?? base.verificationGate,
     rolePolicies: {
       architect: mergeRolePolicy('architect'),

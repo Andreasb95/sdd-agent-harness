@@ -9,8 +9,17 @@ const WriteInputSchema = z.object({
   content: z.string(),
 });
 
+const EditInputSchema = z.object({
+  filePath: z.string(),
+  target: z.string().min(1),
+  replacement: z.string(),
+  replaceAll: z.boolean().optional(),
+});
+
 const ReadInputSchema = z.object({
   filePath: z.string(),
+  startLine: z.number().int().min(1).optional(),
+  endLine: z.number().int().min(1).optional(),
 });
 
 const ListFilesSchema = z.object({
@@ -18,12 +27,44 @@ const ListFilesSchema = z.object({
   maxDepth: z.number().int().min(1).max(6).optional(),
 });
 
+const SearchFilesSchema = z.object({
+  query: z.string().min(1),
+  dir: z.string().optional(),
+  isRegex: z.boolean().optional(),
+  maxMatches: z.number().int().min(1).max(100).optional(),
+});
+
 const LoadSkillSchema = z.object({
   skillName: z.string(),
   resourcePath: z.string().optional(),
 });
 
-const IGNORED_DIRS = new Set(['node_modules', '.git', 'dist']);
+export interface ScopedToolsLimits {
+  maxReadChars?: number;
+  maxListFiles?: number;
+}
+
+export interface SearchMatch {
+  filePath: string;
+  lineNumber: number;
+  line: string;
+}
+
+const IGNORED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  'coverage',
+  '.next',
+  '.turbo',
+  '.cache',
+]);
+
+const DEFAULT_MAX_READ_CHARS = 24_000;
+const DEFAULT_MAX_LIST_FILES = 250;
+const MAX_SEARCH_FILE_BYTES = 512 * 1024;
+const MAX_SEARCH_LINE_CHARS = 200;
 
 function normalizePosix(p: string): string {
   return p.replace(/\\/g, '/').replace(/^\.\//, '');
@@ -53,27 +94,36 @@ async function collectFiles(
   currentDir: string,
   depth: number,
   maxDepth: number,
-  out: string[]
-): Promise<void> {
-  if (depth > maxDepth) return;
+  out: string[],
+  limit?: number
+): Promise<boolean> {
+  if (depth > maxDepth) return false;
   const entries = await fs.readdir(currentDir, { withFileTypes: true });
   for (const entry of entries) {
     if (IGNORED_DIRS.has(entry.name)) continue;
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      await collectFiles(workspaceRoot, fullPath, depth + 1, maxDepth, out);
+      const truncated = await collectFiles(workspaceRoot, fullPath, depth + 1, maxDepth, out, limit);
+      if (truncated) return true;
     } else if (entry.isFile()) {
+      if (limit !== undefined && out.length >= limit) {
+        return true;
+      }
       out.push(path.relative(workspaceRoot, fullPath).replace(/\\/g, '/'));
     }
   }
+  return false;
 }
 
 export function createScopedTools(
   workspaceRoot: string,
   allowedWriteFiles: string[],
-  skillsDir = '.agent/skills'
+  skillsDir = '.agent/skills',
+  limits?: ScopedToolsLimits
 ): ToolDefinition[] {
   const normalizedAllowed = new Set(allowedWriteFiles.map((f) => normalizePosix(f)));
+  const maxReadChars = limits?.maxReadChars ?? DEFAULT_MAX_READ_CHARS;
+  const maxListFiles = limits?.maxListFiles ?? DEFAULT_MAX_LIST_FILES;
 
   return [
     {
@@ -90,29 +140,155 @@ export function createScopedTools(
     },
     {
       name: 'list_project_files',
-      description: 'List files in the project workspace (skipping node_modules, .git, and dist).',
+      description: `List files in the project workspace (capped at ${maxListFiles} files; skips build/cache/node_modules/.git directories).`,
       inputSchema: z.toJSONSchema(ListFilesSchema) as Record<string, unknown>,
       execute: async (rawArgs) => {
         const { dir = '.', maxDepth = 3 } = ListFilesSchema.parse(rawArgs ?? {});
         const targetDir = dir === '.' ? path.resolve(workspaceRoot) : resolveSafePath(workspaceRoot, dir);
         const files: string[] = [];
-        await collectFiles(path.resolve(workspaceRoot), targetDir, 1, maxDepth, files);
-        return files.sort();
+        const truncated = await collectFiles(
+          path.resolve(workspaceRoot),
+          targetDir,
+          1,
+          maxDepth,
+          files,
+          maxListFiles
+        );
+        files.sort();
+        if (truncated) {
+          files.push(`... (truncated at ${maxListFiles} files; pass 'dir' to narrow)`);
+        }
+        return files;
+      },
+    },
+    {
+      name: 'search_project_files',
+      description: 'Search text or regex across project files to locate symbols without reading entire files.',
+      inputSchema: z.toJSONSchema(SearchFilesSchema) as Record<string, unknown>,
+      execute: async (rawArgs) => {
+        const { query, dir = '.', isRegex = false, maxMatches = 30 } = SearchFilesSchema.parse(rawArgs);
+        const root = path.resolve(workspaceRoot);
+        const targetDir = dir === '.' ? root : resolveSafePath(root, dir);
+        const files: string[] = [];
+        await collectFiles(root, targetDir, 1, 6, files);
+        files.sort();
+
+        const regex = isRegex ? new RegExp(query) : null;
+        const matches: SearchMatch[] = [];
+
+        for (const relFile of files) {
+          if (matches.length >= maxMatches) break;
+          const fullPath = path.join(root, relFile);
+          let stat;
+          try {
+            stat = await fs.stat(fullPath);
+          } catch {
+            continue;
+          }
+          if (stat.size > MAX_SEARCH_FILE_BYTES) continue;
+
+          let content: string;
+          try {
+            content = await fs.readFile(fullPath, 'utf-8');
+          } catch {
+            continue;
+          }
+
+          if (content.includes('\0')) continue;
+
+          const lines = content.split(/\r?\n/);
+          for (let i = 0; i < lines.length; i++) {
+            const line = lines[i];
+            const found = regex ? regex.test(line) : line.includes(query);
+            if (found) {
+              const trimmed = line.trim();
+              matches.push({
+                filePath: relFile,
+                lineNumber: i + 1,
+                line:
+                  trimmed.length > MAX_SEARCH_LINE_CHARS
+                    ? `${trimmed.slice(0, MAX_SEARCH_LINE_CHARS)}...`
+                    : trimmed,
+              });
+              if (matches.length >= maxMatches) break;
+            }
+          }
+        }
+
+        return matches;
       },
     },
     {
       name: 'read_project_file',
-      description: 'Read an existing file in the project workspace.',
+      description: `Read a file (or optional 1-based startLine/endLine range) in the project workspace. Output is truncated at ${maxReadChars} characters.`,
       inputSchema: z.toJSONSchema(ReadInputSchema) as Record<string, unknown>,
       execute: async (rawArgs) => {
-        const { filePath } = ReadInputSchema.parse(rawArgs);
+        const { filePath, startLine, endLine } = ReadInputSchema.parse(rawArgs);
         const fullPath = resolveSafePath(workspaceRoot, filePath);
-        return await fs.readFile(fullPath, 'utf-8');
+        const raw = await fs.readFile(fullPath, 'utf-8');
+
+        let content = raw;
+        if (startLine !== undefined || endLine !== undefined) {
+          const lines = raw.split(/\r?\n/);
+          const from = Math.max(1, startLine ?? 1);
+          const to = Math.min(lines.length, endLine ?? lines.length);
+          if (from > to) {
+            return '';
+          }
+          content = lines.slice(from - 1, to).join('\n');
+        }
+
+        if (content.length > maxReadChars) {
+          return `${content.slice(0, maxReadChars)}\n\n... [truncated at ${maxReadChars} chars; pass startLine/endLine to read a specific section]`;
+        }
+
+        return content;
+      },
+    },
+    {
+      name: 'edit_project_file',
+      description: 'Apply a targeted search/replace edit within your assigned allowedFiles (preferred over write_project_file for small changes to save output tokens).',
+      inputSchema: z.toJSONSchema(EditInputSchema) as Record<string, unknown>,
+      execute: async (rawArgs) => {
+        const { filePath, target, replacement, replaceAll = false } = EditInputSchema.parse(rawArgs);
+        const cleanRel = normalizePosix(filePath);
+
+        if (!normalizedAllowed.has(cleanRel)) {
+          throw new Error(
+            `ACCESS DENIED: You are not allowed to edit "${cleanRel}". Your allowed files are: ${Array.from(normalizedAllowed).join(', ')}`
+          );
+        }
+
+        const fullPath = resolveSafePath(workspaceRoot, cleanRel);
+        const existing = await fs.readFile(fullPath, 'utf-8');
+
+        const firstIdx = existing.indexOf(target);
+        if (firstIdx === -1) {
+          throw new Error(`Target text not found in "${cleanRel}". Read the relevant lines first and retry with an exact match.`);
+        }
+
+        const occurrences = existing.split(target).length - 1;
+        if (!replaceAll && occurrences > 1) {
+          throw new Error(
+            `Target text matched ${occurrences} times in "${cleanRel}". Include more surrounding context or set replaceAll=true.`
+          );
+        }
+
+        const updated = replaceAll
+          ? existing.split(target).join(replacement)
+          : existing.slice(0, firstIdx) + replacement + existing.slice(firstIdx + target.length);
+
+        await fs.writeFile(fullPath, updated, 'utf-8');
+        return {
+          status: 'edited',
+          filePath: cleanRel,
+          replacements: replaceAll ? occurrences : 1,
+        };
       },
     },
     {
       name: 'write_project_file',
-      description: 'Write or update a file within your assigned allowedFiles.',
+      description: 'Create or fully overwrite a file within your assigned allowedFiles. Prefer edit_project_file for targeted changes to existing files.',
       inputSchema: z.toJSONSchema(WriteInputSchema) as Record<string, unknown>,
       execute: async (rawArgs) => {
         const { filePath, content } = WriteInputSchema.parse(rawArgs);

@@ -5,9 +5,13 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { loadSddConfig } from '../src/config/sddConfig';
 import { createSwarmPlanSchema, type WorkPackage } from '../src/config/schemas/swarmPlan';
-import { parseTscDiagnostics } from '../src/core/gates/typescriptGate';
+import { parseTestFailurePaths, parseTscDiagnostics } from '../src/core/gates/typescriptGate';
 import { routeCompilerErrorsToPackages } from '../src/core/gates/errorRouter';
-import { createScopedTools, resolveSafePath } from '../src/tools/scopedFileTools';
+import { runDependencyAwareSwarm } from '../src/core/swarmScheduler';
+import { PipelineTelemetry } from '../src/core/telemetry';
+import { PRESETS } from '../src/config/presets';
+import type { IdeHostAdapter } from '../src/core/hostAdapter';
+import { createScopedTools, resolveSafePath, type SearchMatch } from '../src/tools/scopedFileTools';
 import {
   discoverSkills,
   loadSkillContent,
@@ -328,5 +332,284 @@ describe('VS Code extension manifest', () => {
 
     const agentMd = await fs.readFile(path.join(process.cwd(), '.github', 'agents', 'sdd.agent.md'), 'utf-8');
     assert.match(agentMd, /sddPipeline/);
+  });
+});
+
+describe('token-saving scoped file tools', () => {
+  it('supports edit_project_file with uniqueness check, replaceAll, and access control', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sdd-edit-'));
+    try {
+      await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+      const filePath = path.join(tmpDir, 'src', 'app.ts');
+      await fs.writeFile(filePath, 'export const a = 1;\nexport const b = 1;\n', 'utf-8');
+
+      const tools = createScopedTools(tmpDir, ['src/app.ts']);
+      const editTool = tools.find((t) => t.name === 'edit_project_file')!;
+
+      await assert.rejects(
+        () => editTool.execute({ filePath: 'src/other.ts', target: 'a', replacement: 'z' }),
+        /ACCESS DENIED/
+      );
+
+      await assert.rejects(
+        () => editTool.execute({ filePath: 'src/app.ts', target: 'missing', replacement: 'z' }),
+        /not found/
+      );
+
+      await assert.rejects(
+        () => editTool.execute({ filePath: 'src/app.ts', target: '= 1', replacement: '= 2' }),
+        /matched 2 times/
+      );
+
+      const single = await editTool.execute({
+        filePath: 'src/app.ts',
+        target: 'export const a = 1;',
+        replacement: 'export const a = 10;',
+      });
+      assert.deepEqual(single, { status: 'edited', filePath: 'src/app.ts', replacements: 1 });
+
+      const all = await editTool.execute({
+        filePath: 'src/app.ts',
+        target: 'export const',
+        replacement: 'export const /*ok*/',
+        replaceAll: true,
+      });
+      assert.deepEqual(all, { status: 'edited', filePath: 'src/app.ts', replacements: 2 });
+
+      const updated = await fs.readFile(filePath, 'utf-8');
+      assert.match(updated, /export const \/\*ok\*\/ a = 10;/);
+      assert.match(updated, /export const \/\*ok\*\/ b = 1;/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports search_project_files while skipping ignored directories', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sdd-search-'));
+    try {
+      await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+      await fs.mkdir(path.join(tmpDir, 'dist'), { recursive: true });
+      await fs.writeFile(path.join(tmpDir, 'src', 'svc.ts'), 'line1\nexport function myToken() {}\n', 'utf-8');
+      await fs.writeFile(path.join(tmpDir, 'dist', 'svc.js'), 'function myToken() {}\n', 'utf-8');
+
+      const tools = createScopedTools(tmpDir, []);
+      const searchTool = tools.find((t) => t.name === 'search_project_files')!;
+
+      const plain = (await searchTool.execute({ query: 'myToken' })) as SearchMatch[];
+      assert.equal(plain.length, 1);
+      assert.equal(plain[0].filePath, 'src/svc.ts');
+      assert.equal(plain[0].lineNumber, 2);
+
+      const regex = (await searchTool.execute({ query: 'function\\s+my\\w+', isRegex: true })) as SearchMatch[];
+      assert.equal(regex.length, 1);
+      assert.equal(regex[0].filePath, 'src/svc.ts');
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('supports line ranges and maxReadChars truncation in read_project_file', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sdd-read-'));
+    try {
+      await fs.mkdir(path.join(tmpDir, 'src'), { recursive: true });
+      const lines = Array.from({ length: 10 }, (_, i) => `line-${i + 1}: ${'x'.repeat(20)}`);
+      await fs.writeFile(path.join(tmpDir, 'src', 'big.ts'), lines.join('\n'), 'utf-8');
+
+      const tools = createScopedTools(tmpDir, [], '.agent/skills', { maxReadChars: 60, maxListFiles: 2 });
+      const readTool = tools.find((t) => t.name === 'read_project_file')!;
+
+      const slice = (await readTool.execute({ filePath: 'src/big.ts', startLine: 2, endLine: 3 })) as string;
+      assert.equal(slice, `${lines[1]}\n${lines[2]}`);
+
+      const truncated = (await readTool.execute({ filePath: 'src/big.ts' })) as string;
+      assert.match(truncated, /truncated at 60 chars/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('test failure parsing and smart error routing', () => {
+  it('extracts workspace-relative paths from test stack traces', () => {
+    const tmpRoot = path.resolve(os.tmpdir(), 'sdd-stack-root');
+    const output = [
+      'AssertionError: expected 1 to equal 2',
+      `    at TestContext.<anonymous> (${path.join(tmpRoot, 'tests', 'math.test.ts')}:12:5)`,
+      '    at async Test.run (node:internal/test_runner/test:100:1)',
+      `    at file:///${path.join(tmpRoot, 'src', 'math.ts').replace(/\\/g, '/')}:4:3`,
+    ].join('\n');
+
+    const failures = parseTestFailurePaths(output, tmpRoot);
+    assert.equal(failures.length, 2);
+    assert.equal(failures[0].filePath, 'tests/math.test.ts');
+    assert.equal(failures[0].lineNumber, 12);
+    assert.equal(failures[1].filePath, 'src/math.ts');
+  });
+
+  it('supports includeDependents=false and fallbackTestPackages=true', () => {
+    const packages: WorkPackage[] = [
+      {
+        id: 'wp-core',
+        specialty: 'core',
+        title: 'Core implementation',
+        instructions: 'Implement core module.',
+        allowedFiles: ['src/core.ts'],
+        dependsOn: [],
+      },
+      {
+        id: 'wp-tests',
+        specialty: 'tests',
+        title: 'Core unit tests',
+        instructions: 'Add unit tests.',
+        allowedFiles: ['tests/core.test.ts'],
+        dependsOn: ['wp-core'],
+      },
+    ];
+
+    const onlyBroken = routeCompilerErrorsToPackages(
+      packages,
+      [{ filePath: 'src/core.ts', lineNumber: 5, problem: 'TS2322: bad type', source: 'tsc' }],
+      { includeDependents: false }
+    );
+    assert.deepEqual(onlyBroken.packagesToRerun.map((p) => p.id), ['wp-core']);
+
+    const fallback = routeCompilerErrorsToPackages(
+      packages,
+      [{ problem: 'Test command exited with 1', source: 'test' }],
+      { includeDependents: false, fallbackTestPackages: true }
+    );
+    assert.deepEqual(fallback.packagesToRerun.map((p) => p.id), ['wp-tests']);
+    assert.equal(fallback.unownedFailures.length, 0);
+  });
+});
+
+describe('swarmScheduler repair continuity and cancellation', () => {
+  it('avoids deadlock on repair subsets using initialCompletedSummaries and truncates summaries', async () => {
+    const capturedMessages: string[] = [];
+    const adapter: IdeHostAdapter = {
+      workspaceRoot: process.cwd(),
+      streamText: () => {},
+      reportProgress: () => {},
+      requestApproval: async () => true,
+      generateCompletion: async (messages) => {
+        capturedMessages.push(messages.map((m) => m.content).join('\n'));
+        return 'A'.repeat(500);
+      },
+    };
+
+    const telemetry = new PipelineTelemetry();
+    const initial = new Map<string, string>([['wp-core', 'Upstream core done']]);
+    const repairPkg: WorkPackage = {
+      id: 'wp-tests',
+      specialty: 'tests',
+      title: 'Fix tests package',
+      instructions: 'Update assertions.',
+      allowedFiles: ['tests/harness.test.ts'],
+      dependsOn: ['wp-core'],
+    };
+
+    const summaries = await runDependencyAwareSwarm(
+      [repairPkg],
+      'Spec summary',
+      'Developer role',
+      adapter,
+      {
+        maxConcurrency: 2,
+        developerPolicy: PRESETS['typescript-node'].rolePolicies.developer,
+        skillsDir: '.agent/skills',
+        initialCompletedSummaries: initial,
+        developerSkillContext: 'SHARED_SKILL_BLOCK',
+        limits: {
+          maxToolIterations: 5,
+          maxReadChars: 4000,
+          maxListFiles: 50,
+          maxSummaryChars: 200,
+        },
+        telemetry,
+        phaseLabel: 'Repair#1',
+      }
+    );
+
+    assert.equal(capturedMessages.length, 1);
+    assert.match(capturedMessages[0], /SHARED_SKILL_BLOCK/);
+    assert.match(capturedMessages[0], /Upstream core done/);
+    assert.ok((summaries.get('wp-tests') ?? '').length <= 230);
+    assert.equal(telemetry.getMetrics()[0].phase, 'Repair#1:wp-tests');
+  });
+
+  it('aborts promptly when adapter.isCancelled returns true', async () => {
+    const adapter: IdeHostAdapter = {
+      workspaceRoot: process.cwd(),
+      isCancelled: () => true,
+      streamText: () => {},
+      reportProgress: () => {},
+      requestApproval: async () => true,
+      generateCompletion: async () => 'should not run',
+    };
+
+    await assert.rejects(
+      () =>
+        runDependencyAwareSwarm(
+          [
+            {
+              id: 'wp-only',
+              specialty: 'core',
+              title: 'Single package task',
+              instructions: 'Do work.',
+              allowedFiles: ['src/only.ts'],
+              dependsOn: [],
+            },
+          ],
+          'Spec',
+          'Role',
+          adapter,
+          {
+            maxConcurrency: 1,
+            developerPolicy: PRESETS['typescript-node'].rolePolicies.developer,
+            skillsDir: '.agent/skills',
+          }
+        ),
+      /cancelled/i
+    );
+  });
+});
+
+describe('PipelineTelemetry and limits config', () => {
+  it('merges partial limits overrides in loadSddConfig', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'sdd-limits-'));
+    try {
+      await fs.writeFile(
+        path.join(tmpDir, 'sdd.config.json'),
+        JSON.stringify({ limits: { maxToolIterations: 8, maxTotalEstimatedTokens: 5000 } }),
+        'utf-8'
+      );
+      const cfg = await loadSddConfig(tmpDir);
+      assert.equal(cfg.limits.maxToolIterations, 8);
+      assert.equal(cfg.limits.maxTotalEstimatedTokens, 5000);
+      assert.equal(cfg.limits.maxReadChars, 24_000);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('records metrics, enforces token budget, and formats markdown summary', () => {
+    const telemetry = new PipelineTelemetry();
+    telemetry.record({
+      phase: 'Architect#1',
+      tier: 'reasoning',
+      inputTokens: 400,
+      outputTokens: 150,
+      toolCalls: 2,
+      durationMs: 1200,
+      estimated: true,
+    });
+    assert.equal(telemetry.totalTokens(), 550);
+    assert.doesNotThrow(() => telemetry.assertWithinBudget(1000));
+    assert.throws(() => telemetry.assertWithinBudget(500), /Token budget exceeded/);
+
+    const md = telemetry.formatSummaryMarkdown();
+    assert.match(md, /Pipeline Telemetry/);
+    assert.match(md, /Architect#1/);
+    assert.match(md, /~400/);
   });
 });

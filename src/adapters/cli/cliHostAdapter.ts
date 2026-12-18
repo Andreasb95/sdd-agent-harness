@@ -1,17 +1,30 @@
 import * as readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 import { IdeHostAdapter, ChatMessage, ToolDefinition } from '../../core/hostAdapter';
+import type { SddConfig } from '../../config/sddConfig';
+import type { CompletionResult } from '../../core/telemetry';
+
+export interface CliLlmClient {
+  generateCompletion(
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    tier: 'fast' | 'standard' | 'reasoning'
+  ): Promise<string>;
+  generateCompletionDetailed(
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    tier: 'fast' | 'standard' | 'reasoning',
+    options?: { maxToolIterations?: number }
+  ): Promise<CompletionResult>;
+}
 
 export class CliHostAdapter implements IdeHostAdapter {
   constructor(
     public readonly workspaceRoot: string,
     public readonly configPath: string | undefined,
     private readonly autoApprove: boolean,
-    private readonly llmClient: (
-      messages: ChatMessage[],
-      tools: ToolDefinition[],
-      tier: 'fast' | 'standard' | 'reasoning'
-    ) => Promise<string>
+    private readonly llmClient: CliLlmClient,
+    public readonly config?: SddConfig
   ) {}
 
   streamText(markdown: string): void {
@@ -38,6 +51,15 @@ export class CliHostAdapter implements IdeHostAdapter {
   }
 
   generateCompletion(messages: ChatMessage[], tools: ToolDefinition[], tier: 'fast' | 'standard' | 'reasoning') {
-    return this.llmClient(messages, tools, tier);
+    return this.llmClient.generateCompletion(messages, tools, tier);
+  }
+
+  generateCompletionDetailed(
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    tier: 'fast' | 'standard' | 'reasoning',
+    options?: { maxToolIterations?: number }
+  ): Promise<CompletionResult> {
+    return this.llmClient.generateCompletionDetailed(messages, tools, tier, options);
   }
 }

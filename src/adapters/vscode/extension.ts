@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { loadSddConfig } from '../../config/sddConfig';
 import { ChatMessage, IdeHostAdapter, ToolDefinition } from '../../core/hostAdapter';
 import { runFullSDDPipeline } from '../../core/sddOrchestrator';
+import { estimateTokens, type CompletionResult } from '../../core/telemetry';
 
 const PIPELINE_TOOL_NAME = 'sdd-agent-harness_runPipeline';
 const PIPELINE_COMMAND_ID = 'sdd-agent-harness.runPipeline';
@@ -26,9 +27,104 @@ async function createVsCodeHostAdapter(
   const sddConfig = await loadSddConfig(workspaceRoot, options.configPath);
   const transcriptChunks: string[] = [];
 
+  async function generateCompletionDetailed(
+    messages: ChatMessage[],
+    tools: ToolDefinition[],
+    tier: 'fast' | 'standard' | 'reasoning',
+    callOptions?: { maxToolIterations?: number }
+  ): Promise<CompletionResult> {
+    const family = sddConfig.models[tier];
+    const [model] = await vscode.lm.selectChatModels({ vendor: 'copilot', family });
+    const activeModel = model ?? (await vscode.lm.selectChatModels({ vendor: 'copilot' }))[0];
+    if (!activeModel) throw new Error('No Copilot model available.');
+
+    const lmMessages = messages.map((m) =>
+      m.role === 'assistant'
+        ? vscode.LanguageModelChatMessage.Assistant(m.content)
+        : vscode.LanguageModelChatMessage.User(m.content)
+    );
+
+    const lmTools: vscode.LanguageModelChatTool[] = tools.map((t) => ({
+      name: t.name,
+      description: t.description,
+      inputSchema: t.inputSchema,
+    }));
+
+    const maxIterations = callOptions?.maxToolIterations ?? sddConfig.limits.maxToolIterations;
+    let estimatedInputTokens = estimateTokens(messages.map((m) => m.content).join('\n'));
+    let estimatedOutputTokens = 0;
+    let toolCalls = 0;
+
+    for (let iteration = 0; iteration < maxIterations; iteration++) {
+      if (token.isCancellationRequested) {
+        throw new Error('Operation cancelled by user.');
+      }
+
+      const response = await activeModel.sendRequest(lmMessages, { tools: lmTools }, token);
+      let text = '';
+      const calls: vscode.LanguageModelToolCallPart[] = [];
+
+      for await (const part of response.stream) {
+        if (part instanceof vscode.LanguageModelTextPart) text += part.value;
+        else if (part instanceof vscode.LanguageModelToolCallPart) calls.push(part);
+      }
+
+      estimatedOutputTokens += estimateTokens(text);
+
+      if (calls.length === 0) {
+        return {
+          content: text,
+          usage: {
+            inputTokens: estimatedInputTokens,
+            outputTokens: estimatedOutputTokens,
+            toolCalls,
+            estimated: true,
+          },
+        };
+      }
+
+      lmMessages.push(vscode.LanguageModelChatMessage.Assistant(calls));
+      const results: vscode.LanguageModelToolResultPart[] = [];
+
+      for (const call of calls) {
+        if (token.isCancellationRequested) {
+          throw new Error('Operation cancelled by user.');
+        }
+
+        toolCalls++;
+        const tool = tools.find((t) => t.name === call.name);
+        let out: unknown;
+        if (!tool) {
+          out = { error: `Unknown tool: ${call.name}` };
+        } else {
+          try {
+            out = await tool.execute(call.input);
+          } catch (err: any) {
+            out = { error: err instanceof Error ? err.message : String(err) };
+          }
+        }
+
+        const serialized = typeof out === 'string' ? out : JSON.stringify(out);
+        estimatedInputTokens += estimateTokens(serialized);
+
+        results.push(
+          new vscode.LanguageModelToolResultPart(call.callId, [
+            new vscode.LanguageModelTextPart(serialized),
+          ])
+        );
+      }
+
+      lmMessages.push(vscode.LanguageModelChatMessage.User(results));
+    }
+
+    throw new Error(`Tool iteration limit exceeded (${maxIterations}).`);
+  }
+
   return {
     workspaceRoot,
     configPath: options.configPath,
+    config: sddConfig,
+    isCancelled: () => token.isCancellationRequested,
     getTranscript: () => transcriptChunks.join(''),
     streamText: (md: string) => {
       transcriptChunks.push(md);
@@ -62,50 +158,10 @@ async function createVsCodeHostAdapter(
             return res.content;
           },
         })),
-    generateCompletion: async (messages: ChatMessage[], tools: ToolDefinition[], tier) => {
-      const family = sddConfig.models[tier];
-      const [model] = await vscode.lm.selectChatModels({ vendor: 'copilot', family });
-      const activeModel = model ?? (await vscode.lm.selectChatModels({ vendor: 'copilot' }))[0];
-      if (!activeModel) throw new Error('No Copilot model available.');
-
-      const lmMessages = messages.map((m) =>
-        m.role === 'assistant'
-          ? vscode.LanguageModelChatMessage.Assistant(m.content)
-          : vscode.LanguageModelChatMessage.User(m.content)
-      );
-
-      const lmTools: vscode.LanguageModelChatTool[] = tools.map((t) => ({
-        name: t.name,
-        description: t.description,
-        inputSchema: t.inputSchema,
-      }));
-
-      while (true) {
-        const response = await activeModel.sendRequest(lmMessages, { tools: lmTools }, token);
-        let text = '';
-        const calls: vscode.LanguageModelToolCallPart[] = [];
-
-        for await (const part of response.stream) {
-          if (part instanceof vscode.LanguageModelTextPart) text += part.value;
-          else if (part instanceof vscode.LanguageModelToolCallPart) calls.push(part);
-        }
-
-        if (calls.length === 0) return text;
-
-        lmMessages.push(vscode.LanguageModelChatMessage.Assistant(calls));
-        const results: vscode.LanguageModelToolResultPart[] = [];
-
-        for (const call of calls) {
-          const tool = tools.find((t) => t.name === call.name);
-          const out = tool ? await tool.execute(call.input) : { error: `Unknown tool: ${call.name}` };
-          results.push(
-            new vscode.LanguageModelToolResultPart(call.callId, [
-              new vscode.LanguageModelTextPart(typeof out === 'string' ? out : JSON.stringify(out)),
-            ])
-          );
-        }
-        lmMessages.push(vscode.LanguageModelChatMessage.User(results));
-      }
+    generateCompletionDetailed,
+    generateCompletion: async (messages, tools, tier) => {
+      const res = await generateCompletionDetailed(messages, tools, tier);
+      return res.content;
     },
   };
 }

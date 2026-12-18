@@ -1,23 +1,91 @@
+import { execFile } from 'node:child_process';
 import * as fs from 'node:fs/promises';
 import * as path from 'node:path';
+import { promisify } from 'node:util';
 import { z } from 'zod';
 import { IdeHostAdapter, ChatMessage } from './hostAdapter';
 import { loadSddConfig } from '../config/sddConfig';
 import { SwarmPlan, createSwarmPlanSchema } from '../config/schemas/swarmPlan';
 import { isToolAllowed } from '../config/agentPolicies';
-import { discoverSkills } from './skillLoader';
-import { createScopedTools } from '../tools/scopedFileTools';
+import { discoverSkills, loadSkillContent } from './skillLoader';
+import { createScopedTools, resolveSafePath } from '../tools/scopedFileTools';
 import { extractJsonString } from '../utils/jsonExtractor';
 import { runDependencyAwareSwarm } from './swarmScheduler';
 import { createVerificationGate } from './gates/gateFactory';
 import { routeCompilerErrorsToPackages } from './gates/errorRouter';
+import { PipelineTelemetry, invokeAdapterCompletion } from './telemetry';
+
+const execFileAsync = promisify(execFile);
+
+const MAX_INVALID_OUTPUT_CHARS = 2_000;
 
 async function readRoleMd(workspaceRoot: string, rolesDir: string, role: string): Promise<string> {
   return fs.readFile(path.resolve(workspaceRoot, rolesDir, `${role}.md`), 'utf-8');
 }
 
+/**
+ * Collects a compact git diff for modified files (falling back to bounded content for untracked/new files).
+ * Degrades gracefully when the workspace is not a git repository.
+ */
+async function collectReviewDiffContext(
+  workspaceRoot: string,
+  files: string[],
+  maxChars: number
+): Promise<string> {
+  const uniqueFiles = Array.from(new Set(files));
+  if (uniqueFiles.length === 0) return '';
+
+  let diffText = '';
+  try {
+    const { stdout } = await execFileAsync('git', ['diff', '--no-color', '--', ...uniqueFiles], {
+      cwd: workspaceRoot,
+      timeout: 15_000,
+    });
+    diffText = stdout.trim();
+  } catch {
+    return '';
+  }
+
+  let untrackedFiles: string[] = [];
+  try {
+    const { stdout } = await execFileAsync(
+      'git',
+      ['ls-files', '--others', '--exclude-standard', '--', ...uniqueFiles],
+      { cwd: workspaceRoot, timeout: 15_000 }
+    );
+    untrackedFiles = stdout
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+  } catch {
+    untrackedFiles = [];
+  }
+
+  const sections: string[] = [];
+  if (diffText) {
+    sections.push(`### Git diff\n\`\`\`diff\n${diffText}\n\`\`\``);
+  }
+
+  for (const relFile of untrackedFiles) {
+    try {
+      const fullPath = resolveSafePath(workspaceRoot, relFile);
+      const content = await fs.readFile(fullPath, 'utf-8');
+      const snippet =
+        content.length > 4_000 ? `${content.slice(0, 4_000)}\n... [truncated]` : content;
+      sections.push(`### New file: ${relFile}\n\`\`\`\n${snippet}\n\`\`\``);
+    } catch {
+      // Ignore files that cannot be read.
+    }
+  }
+
+  const combined = sections.join('\n\n');
+  if (combined.length <= maxChars) return combined;
+  return `${combined.slice(0, maxChars)}\n\n... [review diff truncated at ${maxChars} chars; use read_project_file for details]`;
+}
+
 export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAdapter): Promise<void> {
-  const config = await loadSddConfig(adapter.workspaceRoot, adapter.configPath);
+  const config = adapter.config ?? (await loadSddConfig(adapter.workspaceRoot, adapter.configPath));
+  const telemetry = new PipelineTelemetry();
 
   const [architectMd, developerMd, reviewerMd] = await Promise.all([
     readRoleMd(adapter.workspaceRoot, config.rolesDir, 'architect'),
@@ -31,11 +99,40 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
       ? skills.map((s) => `- ${s.name}: ${s.description}`).join('\n')
       : '- (none)';
 
-  // 1. ARCHITECT + ZOD VALIDATION
+  // Pre-load required developer skills once so every parallel worker shares the same cached system prompt.
+  const requiredSkillSections: string[] = [];
+  for (const skillName of config.rolePolicies.developer.requiredSkills) {
+    try {
+      const content = await loadSkillContent(adapter.workspaceRoot, skillName, config.skillsDir);
+      requiredSkillSections.push(`## Required Skill: ${skillName}\n${content.trim()}`);
+    } catch {
+      // Missing skill files should not abort the pipeline; developer can still proceed.
+    }
+  }
+
+  const optionalDevSkills = skills.filter(
+    (s) =>
+      config.rolePolicies.developer.allowedOptionalSkills.includes(s.name) &&
+      !config.rolePolicies.developer.requiredSkills.includes(s.name)
+  );
+  const optionalSkillIndex =
+    optionalDevSkills.length > 0
+      ? `## Optional Skills (load on demand via load_skill)\n${optionalDevSkills.map((s) => `- ${s.name}: ${s.description}`).join('\n')}`
+      : '';
+  const developerSkillContext = [...requiredSkillSections, optionalSkillIndex]
+    .filter(Boolean)
+    .join('\n\n');
+
+  const toolLimits = {
+    maxReadChars: config.limits.maxReadChars,
+    maxListFiles: config.limits.maxListFiles,
+  };
+
+  // 1. ARCHITECT + ZOD VALIDATION (compact schema saves prompt tokens on every attempt)
   const swarmPlanSchema = createSwarmPlanSchema(config);
-  const jsonSchema = JSON.stringify(z.toJSONSchema(swarmPlanSchema), null, 2);
+  const jsonSchema = JSON.stringify(z.toJSONSchema(swarmPlanSchema));
   const archTools = [
-    ...createScopedTools(adapter.workspaceRoot, [], config.skillsDir),
+    ...createScopedTools(adapter.workspaceRoot, [], config.skillsDir, toolLimits),
     ...(adapter.getExternalTools?.() ?? []),
   ].filter((t) => isToolAllowed(t.name, config.rolePolicies.architect.allowedTools));
 
@@ -51,14 +148,26 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
   ];
 
   let plan: SwarmPlan | null = null;
+  let nextTier: 'fast' | 'standard' | 'reasoning' = config.rolePolicies.architect.tier;
   for (let attempt = 1; attempt <= 3; attempt++) {
     adapter.reportProgress(`🏗️ Architect generating SwarmPlan (attempt ${attempt}/3)...`);
-    const raw = await adapter.generateCompletion(
+    const raw = await invokeAdapterCompletion(
+      adapter,
+      `Architect#${attempt}`,
       archMessages,
       archTools,
-      config.rolePolicies.architect.tier
+      nextTier,
+      {
+        maxToolIterations: config.limits.maxToolIterations,
+        telemetry,
+        maxTotalEstimatedTokens: config.limits.maxTotalEstimatedTokens,
+      }
     );
-    archMessages.push({ role: 'assistant', content: raw });
+
+    const clippedRaw =
+      raw.length > MAX_INVALID_OUTPUT_CHARS
+        ? `${raw.slice(0, MAX_INVALID_OUTPUT_CHARS)}\n... [truncated]`
+        : raw;
 
     try {
       const parsed = JSON.parse(extractJsonString(raw));
@@ -67,10 +176,15 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
         plan = res.data;
         break;
       }
+      archMessages.push({ role: 'assistant', content: clippedRaw });
       const errMsg = res.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('\n');
       archMessages.push({ role: 'user', content: `Fix these JSON errors and respond only with JSON:\n${errMsg}` });
+      nextTier = config.rolePolicies.architect.tier;
     } catch (e: any) {
+      archMessages.push({ role: 'assistant', content: clippedRaw });
       archMessages.push({ role: 'user', content: `Invalid JSON (${e.message}). Return only raw JSON.` });
+      // Use the fast tier to cheaply repair pure JSON syntax errors.
+      nextTier = 'fast';
     }
   }
 
@@ -90,15 +204,32 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
 
   // 3. PARALLEL SWARM + VERIFICATION GATE LOOP
   const gate = createVerificationGate(config.verificationGate);
-  let activePackages = plan.packages;
+  const originalPackages = plan.packages;
+  let activePackages = originalPackages;
+  const completedSummaries = new Map<string, string>();
   const maxAttempts = gate ? Math.max(1, config.maxRepairAttempts) : 1;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    await runDependencyAwareSwarm(activePackages, plan.architectureSummary, developerMd, adapter, {
-      maxConcurrency: config.maxConcurrency,
-      developerPolicy: config.rolePolicies.developer,
-      skillsDir: config.skillsDir,
-    });
+    const stepSummaries = await runDependencyAwareSwarm(
+      activePackages,
+      plan.architectureSummary,
+      developerMd,
+      adapter,
+      {
+        maxConcurrency: config.maxConcurrency,
+        developerPolicy: config.rolePolicies.developer,
+        skillsDir: config.skillsDir,
+        initialCompletedSummaries: completedSummaries,
+        developerSkillContext,
+        limits: config.limits,
+        telemetry,
+        phaseLabel: attempt === 1 ? 'Swarm' : `Repair#${attempt - 1}`,
+      }
+    );
+
+    for (const [id, summary] of stepSummaries) {
+      completedSummaries.set(id, summary);
+    }
 
     if (!gate) {
       adapter.streamText('\nℹ️ Verification gate is set to "none" — skipping automated verification.\n');
@@ -113,7 +244,10 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
       break;
     }
 
-    const repairPlan = routeCompilerErrorsToPackages(plan.packages, result.failures);
+    const repairPlan = routeCompilerErrorsToPackages(originalPackages, result.failures, {
+      includeDependents: false,
+      fallbackTestPackages: true,
+    });
     if (repairPlan.brokenPackages.size === 0) {
       const details =
         result.rawErrorSummary ??
@@ -138,24 +272,49 @@ export async function runFullSDDPipeline(userPrompt: string, adapter: IdeHostAda
       const errText = errs
         .map((e) => `- ${e.filePath ?? 'unknown'} (line ${e.lineNumber ?? '?'}): ${e.problem}`)
         .join('\n');
-      return { ...pkg, instructions: `${pkg.instructions}\n\nFIX THESE VERIFICATION ERRORS:\n${errText}` };
+      return {
+        ...pkg,
+        instructions: `${pkg.instructions}\n\nFIX THESE VERIFICATION ERRORS (prefer edit_project_file):\n${errText}`,
+      };
     });
   }
 
-  // 4. CODE REVIEWER
+  // 4. CODE REVIEWER (receives spec + architecture summary + compact git diff to minimize tool roundtrips)
   adapter.reportProgress('🔍 Code Reviewer reviewing the result...');
-  const allModifiedFiles = plan.packages.flatMap((p) => p.allowedFiles);
-  const reviewTools = createScopedTools(adapter.workspaceRoot, [], config.skillsDir).filter((t) =>
+  const allModifiedFiles = originalPackages.flatMap((p) => p.allowedFiles);
+  const reviewTools = createScopedTools(adapter.workspaceRoot, [], config.skillsDir, toolLimits).filter((t) =>
     isToolAllowed(t.name, config.rolePolicies.reviewer.allowedTools)
   );
-  const reviewReport = await adapter.generateCompletion(
+  const diffContext = await collectReviewDiffContext(
+    adapter.workspaceRoot,
+    allModifiedFiles,
+    config.limits.maxReadChars
+  );
+
+  const reviewUserContent = [
+    `TASK SPECIFICATION:\n${userPrompt}`,
+    `ARCHITECTURE SUMMARY:\n${plan.architectureSummary}`,
+    `MODIFIED FILES:\n${allModifiedFiles.join(', ')}`,
+    diffContext || 'No git diff available; use read_project_file to inspect modified files.',
+    'Review these changes against the specification.',
+  ].join('\n\n');
+
+  const reviewReport = await invokeAdapterCompletion(
+    adapter,
+    'Reviewer',
     [
       { role: 'system', content: reviewerMd },
-      { role: 'user', content: `Review these files against the specification: ${allModifiedFiles.join(', ')}` },
+      { role: 'user', content: reviewUserContent },
     ],
     reviewTools,
-    config.rolePolicies.reviewer.tier
+    config.rolePolicies.reviewer.tier,
+    {
+      maxToolIterations: config.limits.maxToolIterations,
+      telemetry,
+      maxTotalEstimatedTokens: config.limits.maxTotalEstimatedTokens,
+    }
   );
 
   adapter.streamText(`\n### 🔍 Code Review\n${reviewReport}\n`);
+  adapter.streamText(telemetry.formatSummaryMarkdown());
 }

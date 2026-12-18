@@ -8,6 +8,12 @@
   "maxRepairAttempts": 3,
   "rolesDir": ".agent/roles",
   "skillsDir": ".agent/skills",
+  "limits": {
+    "maxToolIterations": 20,
+    "maxReadChars": 24000,
+    "maxListFiles": 250,
+    "maxSummaryChars": 1200
+  },
   "verificationGate": {
     "type": "typescript",
     "tsconfigPath": "tsconfig.json",

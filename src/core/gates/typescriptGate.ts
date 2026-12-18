@@ -8,6 +8,58 @@ const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
 
 const TSC_DIAGNOSTIC_RE = /^(.+?)\((\d+),(\d+)\):\s+error\s+(TS\d+):\s+(.+)$/;
+const TEST_STACK_FILE_RE =
+  /(?:file:\/\/\/?([A-Za-z]:\/[^\s:()]+|\/[^\s:()]+)|\(?([A-Za-z0-9_./\\-]+\.(?:[cm]?[jt]sx?|json)):(\d+)(?::\d+)?\)?)/g;
+
+/**
+ * Extracts normalized workspace-relative file paths from test runner / stack-trace output.
+ */
+export function parseTestFailurePaths(output: string, workspaceRoot: string): VerificationFailure[] {
+  const root = path.resolve(workspaceRoot);
+  const seen = new Set<string>();
+  const failures: VerificationFailure[] = [];
+
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+
+    TEST_STACK_FILE_RE.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = TEST_STACK_FILE_RE.exec(line)) !== null) {
+      let candidate = match[1] ?? match[2] ?? '';
+      const lineStr = match[3];
+      if (!candidate) continue;
+
+      candidate = decodeURIComponent(candidate).replace(/\\/g, '/');
+      if (candidate.includes('node_modules/') || candidate.startsWith('node:')) continue;
+
+      let relPath = candidate;
+      if (path.isAbsolute(candidate) || /^[A-Za-z]:\//.test(candidate)) {
+        const computed = path.relative(root, path.resolve(candidate));
+        if (computed.startsWith('..') || path.isAbsolute(computed)) continue;
+        relPath = computed.replace(/\\/g, '/');
+      } else {
+        relPath = candidate.replace(/^\.\//, '');
+      }
+
+      if (relPath.startsWith('dist/')) continue;
+
+      const lineNumber = lineStr ? Number(lineStr) : undefined;
+      const key = `${relPath}:${lineNumber ?? ''}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      failures.push({
+        filePath: relPath,
+        lineNumber,
+        problem: line.slice(0, 300),
+        source: 'test',
+      });
+    }
+  }
+
+  return failures;
+}
 
 /**
  * Parses `tsc --noEmit` stdout/stderr into normalized VerificationFailure records.
@@ -85,14 +137,18 @@ export function createTypeScriptGate(config: {
           });
         } catch (err: any) {
           const combined = `${err?.stdout ?? ''}\n${err?.stderr ?? ''}\n${err?.message ?? ''}`.trim();
+          const parsedFailures = parseTestFailurePaths(combined, workspaceRoot);
           return {
             success: false,
-            failures: [
-              {
-                problem: `Test command failed (${config.testCommand}): ${combined.slice(0, 800)}`,
-                source: 'test',
-              },
-            ],
+            failures:
+              parsedFailures.length > 0
+                ? parsedFailures
+                : [
+                    {
+                      problem: `Test command failed (${config.testCommand}): ${combined.slice(0, 800)}`,
+                      source: 'test',
+                    },
+                  ],
             rawErrorSummary: combined.slice(0, 1200),
           };
         }

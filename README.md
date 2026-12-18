@@ -10,7 +10,17 @@ Use this repository as a reusable template for new software projects. Each proje
 2. **Human-in-the-Loop (HITL) Approval**: Displays the plan and requests confirmation before modifying project files.
 3. **Parallel Swarm Execution**: Runs independent `WorkPackage`s concurrently up to `maxConcurrency`, enforcing scoped file access (`allowedFiles`) and workspace path safety.
 4. **Verification Gate & Auto-Repair Loop**: Runs the configured `verificationGate` (TypeScript + tests, custom shell command, or none). If failures map to specific package files, affected packages and their downstream dependents are automatically re-run with error diagnostics.
-5. **Code Review Phase**: Runs `.agent/roles/reviewer.md` against all modified files.
+5. **Code Review Phase**: Runs `.agent/roles/reviewer.md` against the task specification, architecture summary, and a compact `git diff` of modified files.
+6. **Pipeline Telemetry**: Prints a Markdown summary table with phase-by-phase token estimates (or adapter-reported usage), tool calls, and duration.
+
+## Token & Cost Optimizations
+
+- **Targeted edits (`edit_project_file`)**: Developers apply search/replace patches instead of rewriting entire files during repairs.
+- **Scoped discovery (`search_project_files`, bounded `read_project_file` / `list_project_files`)**: Line-range reads and character/file caps prevent oversized context bloat.
+- **Pre-loaded required skills**: Required developer skills are injected once into a shared system prompt across parallel workers to eliminate extra tool roundtrips and maximize prompt caching.
+- **Compact schemas & fast-tier retries**: The Architect receives a minified JSON Schema, and pure JSON syntax errors retry on the `fast` model tier.
+- **Smart repair loop**: Only broken packages are re-run (without losing completed upstream summaries), and `typescript` test stack traces are parsed back to owning packages.
+- **Configurable budgets (`limits`)**: Set `maxToolIterations`, `maxReadChars`, `maxListFiles`, `maxSummaryChars`, and optional `maxTotalEstimatedTokens` in `sdd.config.json`.
 
 ## Quick Start
 
@@ -51,6 +61,12 @@ The harness reads `sdd.config.json` from the workspace root (falling back to the
   "maxRepairAttempts": 3,
   "rolesDir": ".agent/roles",
   "skillsDir": ".agent/skills",
+  "limits": {
+    "maxToolIterations": 20,
+    "maxReadChars": 24000,
+    "maxListFiles": 250,
+    "maxSummaryChars": 1200
+  },
   "verificationGate": {
     "type": "typescript",
     "tsconfigPath": "tsconfig.json",

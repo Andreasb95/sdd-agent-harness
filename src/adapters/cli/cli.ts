@@ -20,13 +20,14 @@ async function main() {
 
   const workspaceRoot = process.cwd();
   const sddConfig = await loadSddConfig(workspaceRoot, configPath);
-  const adapter = new CliHostAdapter(
-    workspaceRoot,
-    configPath,
-    autoApprove,
-    createCopilotCliProvider(sddConfig.models)
-  );
-  await runFullSDDPipeline(prompt, adapter);
+  const provider = createCopilotCliProvider(sddConfig.models, sddConfig.limits.maxToolIterations);
+
+  try {
+    const adapter = new CliHostAdapter(workspaceRoot, configPath, autoApprove, provider, sddConfig);
+    await runFullSDDPipeline(prompt, adapter);
+  } finally {
+    await provider.dispose();
+  }
 }
 
 main().catch((err) => {
